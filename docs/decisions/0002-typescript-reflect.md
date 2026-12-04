@@ -2,7 +2,7 @@
 
 **State**: Implemented for independent trial.
 
-The existing Python prototype proves the shape of a scoped SQLite workflow. Its database and executable continue to serve that workflow. The TypeScript trial has a distinct schema and entrypoint so the local Python demonstrations remain reproducible.
+The original prototype established the scoped SQLite workflow. Its implementation and fixtures are archived in Git at `51094b1`. The active trial uses the TypeScript schema and entrypoint. It starts with its own workspace database.
 
 The trial uses Node 24 native TypeScript execution, node:sqlite and MCP stdio. This gives the existing Agent a direct judgment tool and makes the same workspace usable from a shell without an app server or a separate LLM account. A local file produces a lightweight and browser-readable projection. Hosting live SQLite or an HTTP API would require a separate access model and provide no benefit for this trial's single-agent manual use.
 

@@ -11,4 +11,4 @@ The local MCP server and CLI share the [SQLite store](../../typescript/store.ts)
 
 The evidence is the Raft CLI history text as received, including CLI body annotations. Imported messages are immutable on disk. Edits and deletions to already imported IDs are not synchronized by this trial. The adapter has a bounded number of pages per source per refresh and leaves its old cursor on a history gap. The host must maintain a distinct authorized process per scope and protect local configuration, credentials and the workspace from untrusted callers. Query visibility is determined by the process binding and the most recent read status, not a complete viewer ACL or a remote publishing mechanism.
 
-Verification: `npm run typecheck`, `npm test`, `make test`, `make ci` and `node typescript/examples/demo.ts`. The synthetic fixture uses a followed thread absent from configuration to correct the channel decision.
+Verification: `npm run typecheck`, `make test`, `make ci` and `node typescript/examples/demo.ts`. The synthetic fixture uses a followed thread absent from configuration to correct the channel decision.
