@@ -89,6 +89,7 @@ def rpc(store, req):
         return None
     if not isinstance(params, dict):
         raise RpcError(-32602, "Invalid params")
+    result = None
     if method == "initialize":
         result = dict(
             protocolVersion="2025-06-18",
@@ -120,7 +121,7 @@ def rpc(store, req):
             )
         except (ValueError, sqlite3.Error, TypeError) as e:
             result = dict(isError=True, content=[dict(type="text", text=str(e))])
-    else:
+    if result is None:
         raise RpcError(-32601, "Method not found")
     return dict(jsonrpc="2.0", id=req["id"], result=result)
 
@@ -150,7 +151,8 @@ def main():
     for name in ("db", "agent", "scope"):
         p.add_argument("--" + name, required=True)
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("serve", "review", "history", "memory", "records"):
+    queries = ("review", "history", "memory", "records")
+    for name in ("serve", *queries):
         sub.add_parser(name)
     sub.add_parser("ingest").add_argument("file")
     sub.add_parser("apply").add_argument("id")
@@ -170,7 +172,7 @@ def main():
             data = store.apply(a.id)
         elif a.cmd == "revert":
             data = store.revert(a.key, a.revision)
-        else:
+        elif a.cmd in queries:
             data = getattr(store, a.cmd)()
         print(json.dumps(data, ensure_ascii=False, indent=2))
     finally:

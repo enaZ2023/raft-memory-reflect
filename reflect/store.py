@@ -73,16 +73,16 @@ class Store:
                     require(root is not None, "Import original before retelling")
                     origin = root[0]
                 old = self.one("SELECT origin,text FROM evidence WHERE id=?", (mid,))
-                if old:
+                if old is not None:
                     require(
                         tuple(old) == (origin, content),
                         "Message ID already bound to different evidence",
                     )
-                else:
-                    self.db.execute(
-                        "INSERT INTO evidence(id,origin,text) VALUES(?,?,?)",
-                        (mid, origin, content),
-                    )
+                    continue
+                self.db.execute(
+                    "INSERT INTO evidence(id,origin,text) VALUES(?,?,?)",
+                    (mid, origin, content),
+                )
 
     def activity(self):
         with self.db:

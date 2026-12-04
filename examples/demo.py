@@ -86,10 +86,9 @@ def demo():
                         batch=token,
                         decisions=[record, dict(proposal, action="synthesize")],
                     )
+                    raise AssertionError("Retelling counted as a second source")
                 except ValueError as e:
                     assert "independent origins" in str(e)
-                else:
-                    raise AssertionError("Retelling counted as a second source")
                 assert call("activity")["cursor"] == 0
                 result = call("submit", batch=token, decisions=[record, proposal])
                 assert (
