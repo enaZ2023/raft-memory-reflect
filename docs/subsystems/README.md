@@ -57,3 +57,7 @@ reference, implementation, and verification evidence.
 
 A documentation update alone does not prove the implementation. Existing
 tests and runtime evidence remain necessary for behavior changes.
+
+## Implemented subsystems
+
+- [TypeScript Reflect](reflect-typescript.md) reads authorized Raft sources, stores versioned decisions in SQLite, and builds a local HTML overview.

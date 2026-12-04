@@ -1,0 +1,396 @@
+import { randomUUID } from 'node:crypto';
+import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type { SQLInputValue } from 'node:sqlite';
+import { date, fields, includesSource, integer, object, ReflectError, scopeId, string, uuid } from './config.ts';
+import type { Binding } from './config.ts';
+import type { Evidence, SourceScan } from './raft.ts';
+
+type Source = { source: string; fetched: number; judged: number; checked_at: string | null; judged_at: string | null; gap: string | null; anchor: string | null };
+type Revision = { key: string; version: number; value: string | null; effective: string; reason: string; action: string; created: string; evidence: string; batch: string };
+type Decision = { action: 'observe' | 'exception'; key: string | null; reason: string; evidence: string[] }
+  | { action: 'set' | 'disable'; key: string; value: string | null; effective: string; base: number; reason: string; evidence: string[] };
+type Receipt = { batch: string; revisions: { key: string; version: number }[] };
+
+const create = `
+CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), binding TEXT NOT NULL, generation INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS scopes (scope TEXT PRIMARY KEY, project TEXT NOT NULL, conversation TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sources (
+  scope TEXT NOT NULL REFERENCES scopes(scope), source TEXT NOT NULL, fetched INTEGER NOT NULL DEFAULT 0,
+  judged INTEGER NOT NULL DEFAULT 0, checked_at TEXT, judged_at TEXT, gap TEXT, anchor TEXT, PRIMARY KEY(scope,source)
+);
+CREATE TABLE IF NOT EXISTS evidence (
+  scope TEXT NOT NULL, id TEXT NOT NULL, source TEXT NOT NULL, seq INTEGER NOT NULL,
+  time TEXT NOT NULL, author TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL,
+  PRIMARY KEY(scope,id), UNIQUE(scope,source,seq), FOREIGN KEY(scope,source) REFERENCES sources(scope,source)
+);
+CREATE TABLE IF NOT EXISTS batches (scope TEXT PRIMARY KEY REFERENCES scopes(scope), token TEXT NOT NULL, ids TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS receipts (
+  scope TEXT NOT NULL REFERENCES scopes(scope), token TEXT NOT NULL, payload TEXT NOT NULL, result TEXT NOT NULL,
+  PRIMARY KEY(scope,token)
+);
+CREATE TABLE IF NOT EXISTS revisions (
+  scope TEXT NOT NULL REFERENCES scopes(scope), key TEXT NOT NULL, version INTEGER NOT NULL, value TEXT,
+  effective TEXT NOT NULL, reason TEXT NOT NULL, action TEXT NOT NULL, created TEXT NOT NULL,
+  evidence TEXT NOT NULL, batch TEXT NOT NULL, PRIMARY KEY(scope,key,version)
+);
+CREATE TABLE IF NOT EXISTS observations (
+  scope TEXT NOT NULL REFERENCES scopes(scope), batch TEXT NOT NULL, position INTEGER NOT NULL,
+  key TEXT, action TEXT NOT NULL, reason TEXT NOT NULL, evidence TEXT NOT NULL, created TEXT NOT NULL,
+  PRIMARY KEY(scope,batch,position)
+);
+`;
+
+function fail(code: string, message: string): never {
+  throw new ReflectError(code, message);
+}
+
+export function workspaceDirectory(workspace: string, ...parts: string[]) {
+  let path = workspace;
+  for (const part of parts) {
+    path = join(path, part);
+    mkdirSync(path, { mode: 0o700, recursive: true });
+    if (!lstatSync(path).isDirectory() || realpathSync(path) !== path) {
+      fail('WORKSPACE_PATH', 'Memory and export directories must be within the bound workspace.');
+    }
+  }
+  return path;
+}
+
+export function utcToday() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function decisions(value: unknown): Decision[] {
+  if (!Array.isArray(value) || !value.length || value.length > 25) fail('INVALID_INPUT', 'Provide 1–25 decisions.');
+  return value.map((raw) => {
+    const row = object(raw);
+    const reason = string(row.reason);
+    if (!Array.isArray(row.evidence) || !row.evidence.length || row.evidence.length > 50 ||
+        !row.evidence.every((id) => typeof id === 'string' && uuid.test(id)) ||
+        new Set(row.evidence).size !== row.evidence.length) {
+      fail('INVALID_INPUT', 'Use distinct full evidence IDs from the configured scope.');
+    }
+    const evidence: string[] = row.evidence;
+    if (row.action === 'observe' || row.action === 'exception') {
+      fields(row, ['action', 'reason', 'evidence'], ['key']);
+      return { action: row.action, key: row.key === undefined ? null : string(row.key, 160), reason, evidence };
+    }
+    if (row.action !== 'set' && row.action !== 'disable') fail('INVALID_INPUT', 'Unknown decision action.');
+    fields(row, ['action', 'key', 'base', 'effective', 'reason', 'evidence', ...(row.action === 'set' ? ['value'] : [])]);
+    return {
+      action: row.action, key: string(row.key, 160), value: row.action === 'set' ? string(row.value) : null,
+      effective: date(row.effective), base: integer(row.base), reason, evidence,
+    };
+  });
+}
+
+export class Store {
+  db: DatabaseSync;
+  binding: Binding;
+  scope: string;
+
+  constructor(binding: Binding) {
+    this.binding = binding;
+    this.scope = scopeId(binding);
+    const path = join(workspaceDirectory(binding.workspace, 'memory'), 'reflect.sqlite');
+    const fd = openSync(path, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
+    try {
+      if (!fstatSync(fd).isFile()) fail('WORKSPACE_PATH', 'Expected a regular SQLite file.');
+      fchmodSync(fd, 0o600);
+    } finally {
+      closeSync(fd);
+    }
+    this.db = new DatabaseSync(path, { timeout: 5000 });
+    try {
+      this.db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;');
+      this.transaction(() => {
+        this.db.exec(create);
+        const id = JSON.stringify([binding.identity.agentId, binding.identity.serverId]);
+        this.db.prepare('INSERT OR IGNORE INTO settings VALUES (1,?,0)').run(id);
+        const actual = this.one<{ binding: string }>('SELECT binding FROM settings WHERE id=1');
+        if (actual?.binding !== id) fail('IDENTITY_MISMATCH', 'Database belongs to another Raft identity.');
+        const inserted = this.db.prepare('INSERT OR IGNORE INTO scopes VALUES (?,?,?)')
+          .run(this.scope, binding.project, binding.conversation);
+        if (Number(inserted.changes)) this.changed();
+      });
+    } catch (error) {
+      this.close();
+      throw error;
+    }
+  }
+
+  close() { this.db.close(); }
+
+  one<T>(sql: string, ...params: SQLInputValue[]): T | undefined {
+    return this.db.prepare(sql).get(...params) as T | undefined;
+  }
+
+  all<T>(sql: string, ...params: SQLInputValue[]): T[] {
+    return this.db.prepare(sql).all(...params) as T[];
+  }
+
+  transaction<T>(operation: () => T, mode: 'DEFERRED' | 'IMMEDIATE' = 'IMMEDIATE'): T {
+    this.db.exec('BEGIN ' + mode);
+    try {
+      const result = operation();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  generation() {
+    return this.one<{generation: number}>('SELECT generation FROM settings WHERE id=1')!.generation;
+  }
+
+  private changed() {
+    this.db.exec('UPDATE settings SET generation=generation+1 WHERE id=1');
+  }
+
+  sources(scope = this.scope) {
+    return this.all<Source>('SELECT source,fetched,judged,checked_at,judged_at,gap,anchor FROM sources WHERE scope=? ORDER BY source', scope);
+  }
+
+  import(scan: SourceScan) {
+    if (!includesSource(this.binding, scan.source)) fail('OUT_OF_SCOPE', 'Source is outside the authorized conversation.');
+    return this.transaction(() => {
+      this.db.prepare('INSERT OR IGNORE INTO sources(scope,source) VALUES (?,?)').run(this.scope, scan.source);
+      const source = this.one<Source>('SELECT * FROM sources WHERE scope=? AND source=?', this.scope, scan.source)!;
+      if (source.fetched !== scan.from || (source.checked_at && source.checked_at > scan.checkedAt)) {
+        fail('SCAN_CONFLICT', 'Another refresh advanced this source. Run refresh again.');
+      }
+      let last = scan.from;
+      let anchor = source.anchor;
+      for (const row of scan.evidence) {
+        if (scan.gap || row.source !== scan.source || !uuid.test(row.id) || row.seq <= last || row.seq > scan.through) {
+          fail('INVALID_SCAN', 'Source scan is invalid or incomplete.');
+        }
+        this.db.prepare('INSERT INTO evidence VALUES (?,?,?,?,?,?,?,?)').run(
+          this.scope, row.id, row.source, row.seq, row.time, row.author, row.kind, row.text,
+        );
+        anchor = row.id;
+        last = row.seq;
+      }
+      if (last !== scan.through) fail('INVALID_SCAN', 'Source scan ended before its cursor.');
+      this.db.prepare('UPDATE sources SET fetched=?, checked_at=?, gap=?, anchor=? WHERE scope=? AND source=?').run(
+        scan.through, scan.checkedAt, scan.gap, anchor, this.scope, scan.source,
+      );
+      if (scan.gap) {
+        const batch = this.pending();
+        if (batch?.ids.some((id) => this.evidence(id, this.scope, true)?.source === scan.source)) {
+          this.db.prepare('DELETE FROM batches WHERE scope=?').run(this.scope);
+        }
+      }
+      this.changed();
+    });
+  }
+
+  private pending() {
+    const row = this.one<{ token: string; ids: string }>('SELECT token,ids FROM batches WHERE scope=?', this.scope);
+    return row ? { token: row.token, ids: JSON.parse(row.ids) as string[] } : null;
+  }
+
+  evidence(id: string, scope = this.scope, includeUnavailable = false) {
+    return this.one<Evidence>(`
+      SELECT e.id,e.source,e.seq,e.time,e.author,e.kind,e.text FROM evidence e
+      JOIN sources s USING(scope,source) WHERE e.scope=? AND e.id=? AND (s.gap IS NULL OR ?)
+    `, scope, id, Number(includeUnavailable));
+  }
+
+  activity() {
+    return this.transaction(() => {
+      const pending = this.pending();
+      if (pending) return { batch: pending.token, evidence: pending.ids.map((id) => this.evidence(id)) };
+      const page = this.all<Evidence>(`
+        SELECT e.id,e.source,e.seq,e.time,e.author,e.kind,e.text FROM evidence e
+        JOIN sources s USING(scope,source)
+        WHERE e.scope=? AND e.seq>s.judged AND s.gap IS NULL ORDER BY e.seq,e.id LIMIT 25
+      `, this.scope);
+      if (!page.length) return { batch: null, evidence: [] };
+      const batch = randomUUID();
+      this.db.prepare('INSERT INTO batches VALUES (?,?,?)').run(this.scope, batch, JSON.stringify(page.map((row) => row.id)));
+      return { batch, evidence: page };
+    });
+  }
+
+  private latest(key: string) {
+    return this.one<Revision>('SELECT * FROM revisions WHERE scope=? AND key=? ORDER BY version DESC LIMIT 1', this.scope, key);
+  }
+
+  private existingReceipt<T>(token: string, payload: string) {
+    const receipt = this.one<{payload: string; result: string}>('SELECT payload,result FROM receipts WHERE scope=? AND token=?', this.scope, token);
+    if (!receipt) return;
+    if (receipt.payload !== payload) fail('REPLAY_MISMATCH', 'This request ID was already committed with a different payload.');
+    return JSON.parse(receipt.result) as T;
+  }
+
+  private saveReceipt(token: string, payload: string, result: unknown) {
+    this.db.prepare('INSERT INTO receipts VALUES (?,?,?,?)').run(this.scope, token, payload, JSON.stringify(result));
+    this.changed();
+  }
+
+  submit(token: string, input: unknown): Receipt {
+    const list = decisions(input);
+    const payload = JSON.stringify(list);
+    return this.transaction(() => {
+      const replay = this.existingReceipt<Receipt>(token, payload);
+      if (replay) return replay;
+      const batch = this.pending();
+      if (!batch || batch.token !== token) fail('STALE_BATCH', 'Reload activity and judge the new batch.');
+      const covered = new Set<string>();
+      const revisions: Receipt['revisions'] = [];
+      const now = new Date().toISOString();
+      for (const [position, decision] of list.entries()) {
+        const refs = this.references(decision.evidence, this.scope);
+        if (!refs || !decision.evidence.some((id) => batch.ids.includes(id))) {
+          fail('OUT_OF_SCOPE', 'Each decision must cite available evidence in this scope and cite this batch.');
+        }
+        for (const id of decision.evidence) covered.add(id);
+        const evidence = JSON.stringify(decision.evidence);
+        switch (decision.action) {
+          case 'observe':
+          case 'exception':
+            this.db.prepare('INSERT INTO observations VALUES (?,?,?,?,?,?,?,?)').run(
+              this.scope, token, position, decision.key, decision.action, decision.reason, evidence, now,
+            );
+            break;
+          case 'set':
+          case 'disable': {
+            if (refs.some((row) => row.kind !== 'human' && row.kind !== 'agent')) {
+              fail('INVALID_EVIDENCE', 'Durable decisions require human or agent messages.');
+            }
+            const head = this.latest(decision.key);
+            if ((head?.version ?? 0) !== decision.base) fail('VERSION_CONFLICT', 'Reload memory and use the latest base version.');
+            if (head && !this.references(JSON.parse(head.evidence), this.scope)) {
+              fail('OUT_OF_SCOPE', 'The current revision has unavailable evidence.');
+            }
+            if (decision.action === 'disable' && !head) fail('INVALID_INPUT', 'Only an existing decision can be disabled.');
+            const version = decision.base + 1;
+            this.db.prepare('INSERT INTO revisions VALUES (?,?,?,?,?,?,?,?,?,?)').run(
+              this.scope, decision.key, version, decision.value, decision.effective, decision.reason,
+              decision.action, now, evidence, token,
+            );
+            revisions.push({ key: decision.key, version });
+            break;
+          }
+        }
+      }
+      if (batch.ids.some((id) => !covered.has(id))) fail('INCOMPLETE_BATCH', 'Judge every message in the frozen batch.');
+      for (const id of batch.ids) {
+        const row = this.evidence(id);
+        if (!row) fail('OUT_OF_SCOPE', 'Batch evidence is no longer readable.');
+        this.db.prepare('UPDATE sources SET judged=max(judged,?), judged_at=? WHERE scope=? AND source=?').run(row.seq, now, this.scope, row.source);
+      }
+      this.db.prepare('DELETE FROM batches WHERE scope=?').run(this.scope);
+      const result = { batch: token, revisions };
+      this.saveReceipt(token, payload, result);
+      return result;
+    });
+  }
+
+  revert(token: string, key: string, base: number, reason: string) {
+    const payload = JSON.stringify({ key, base, reason });
+    return this.transaction(() => {
+      const replay = this.existingReceipt<{key: string; version: number}>(token, payload);
+      if (replay) return replay;
+      const head = this.latest(key);
+      if (!head || head.version !== base) fail('VERSION_CONFLICT', 'Reload memory before withdrawing the latest version.');
+      const before = this.one<Revision>(`
+        SELECT * FROM revisions WHERE scope=? AND key=? AND version<? AND effective<=?
+        ORDER BY effective DESC,version DESC LIMIT 1
+      `, this.scope, key, base, head.effective);
+      const evidence = [...new Set<string>([
+        ...JSON.parse(head.evidence), ...(before ? JSON.parse(before.evidence) : []),
+      ])];
+      if (!this.references(evidence, this.scope)) fail('OUT_OF_SCOPE', 'The withdrawal requires unavailable evidence.');
+      const result = { key, version: base + 1 };
+      this.db.prepare('INSERT INTO revisions VALUES (?,?,?,?,?,?,?,?,?,?)').run(
+        this.scope, key, result.version, before?.value ?? null, head.effective, reason,
+        'revert', new Date().toISOString(), JSON.stringify(evidence), token,
+      );
+      this.saveReceipt(token, payload, result);
+      return result;
+    });
+  }
+
+  private references(ids: string[], scope: string) {
+    const rows: Evidence[] = [];
+    for (const id of ids) {
+      const row = this.evidence(id, scope);
+      if (!row) return null;
+      rows.push(row);
+    }
+    return rows;
+  }
+
+  private revisionView(row: Revision, scope: string) {
+    const evidence = this.references(JSON.parse(row.evidence), scope);
+    if (!evidence) return null;
+    return { key: row.key, version: row.version, value: row.value, effective: row.effective,
+      action: row.action, reason: row.reason, created: row.created, evidence };
+  }
+
+  private current(day: string, scope: string) {
+    const heads = this.all<Revision>(`
+      SELECT * FROM revisions r WHERE scope=? AND NOT EXISTS (
+        SELECT 1 FROM revisions n WHERE n.scope=r.scope AND n.key=r.key AND n.version>r.version
+      ) ORDER BY key
+    `, scope);
+    const current = this.all<Revision>(`
+      SELECT * FROM revisions r WHERE scope=? AND effective<=? AND NOT EXISTS (
+        SELECT 1 FROM revisions n WHERE n.scope=r.scope AND n.key=r.key AND n.effective<=?
+        AND (n.effective>r.effective OR (n.effective=r.effective AND n.version>r.version))
+      ) ORDER BY key
+    `, scope, day, day);
+    const available = heads.filter((row) => this.revisionView(row, scope));
+    const keys = new Set(available.map((row) => row.key));
+    return {
+      asOf: day,
+      heads: available.map((row) => ({ key: row.key, base: row.version })),
+      decisions: current.filter((row) => keys.has(row.key) && row.value !== null).flatMap((row) => {
+        const view = this.revisionView(row, scope);
+        return view ? [view] : [];
+      }),
+    };
+  }
+
+  memory(day: string) {
+    return this.transaction(() => this.current(day, this.scope), 'DEFERRED');
+  }
+
+  private historyView(scope: string, key: string | null, limit: number | null) {
+    const revisions = this.all<Revision>(`
+      SELECT * FROM revisions WHERE scope=? AND (? IS NULL OR key=?) ORDER BY created DESC,rowid DESC LIMIT ?
+    `, scope, key, key, limit ?? -1).flatMap((row) => {
+      const view = this.revisionView(row, scope);
+      return view ? [view] : [];
+    });
+    const observations = this.all<{ key: string | null; action: string; reason: string; evidence: string; created: string }>(`
+      SELECT key,action,reason,evidence,created FROM observations WHERE scope=? AND (? IS NULL OR key=?)
+      ORDER BY created DESC,rowid DESC LIMIT ?
+    `, scope, key, key, limit ?? -1).flatMap((row) => {
+      const evidence = this.references(JSON.parse(row.evidence), scope);
+      return evidence ? [{ ...row, evidence }] : [];
+    });
+    return { revisions, observations };
+  }
+
+  history(key: string | null) {
+    return this.transaction(() => this.historyView(this.scope, key, null), 'DEFERRED');
+  }
+
+  overview(day: string) {
+    return this.transaction(() => ({
+      generation: this.generation(),
+      projects: this.all<{scope: string; project: string; conversation: string}>(
+        'SELECT * FROM scopes ORDER BY project,conversation',
+      ).map((row) => ({
+        ...row, ...this.current(day, row.scope), ...this.historyView(row.scope, null, 12), sources: this.sources(row.scope),
+      })),
+    }), 'DEFERRED');
+  }
+}
