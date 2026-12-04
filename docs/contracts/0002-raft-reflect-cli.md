@@ -1,0 +1,15 @@
+# 0002. Raft history contract for Reflect
+
+Version observed on this Computer: **Raft CLI and daemon 1.53.0**. The oracle is the installed CLI's help and output, exercised under a server-confirmed Agent identity. The adapter uses named CLI commands and does not access Raft's internal API.
+
+| Command | Fields used |
+| --- | --- |
+| `raft auth whoami` | JSON `ok`, `data.agentId`, `data.serverConfirmed`, and confirmed `data.server.id`. The top-level environment-derived `data.serverId` can be null. |
+| `raft channel info TARGET` | Exact channel name and canonical UUID. |
+| `raft thread list` | Count, thread target, parent target and UUID. A followed target is eligible only if it is inside the bound conversation. |
+| `raft message search --target TARGET --sort recent --limit 50` | Full `msg:` references and source labels as possible anchors. A channel search can include child conversations. Search previews never become evidence. |
+| `raft message read --target TARGET --around UUID --limit N` | Numbered rows with full UUID, sequence, UTC time, kind and rendered body, plus Older/Newer navigation. The response must confirm that the read position did not move and include the requested anchor. |
+
+Exact history reads are used on both sides of an anchor to avoid `--unread` or moving the work inbox. The adapter overlaps pages by a known UUID, follows each direction only while progressing, deduplicates overlap, and lowers page size if the CLI prints its 16 KB cut notice. It reports a gap if the source is unanchored, inaccessible, truncated at the minimum viable page size, cannot be parsed, or exceeds the scan budget. Progress is recorded only for a completed interval. Discovery covers followed threads, explicit supplements and previously read sources. It does not enumerate every thread the Agent has ever participated in. Task conversations are not eligible sources for this trial.
+
+Primary runtime contracts: [Node's TypeScript execution](https://nodejs.org/docs/latest-v24.x/api/typescript.html) and [MCP stdio](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports).

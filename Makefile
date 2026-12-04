@@ -9,7 +9,7 @@ help:
 	@echo "  make check-pr FILE=<pr-body.md>        Validate a PR description file against the PR contract"
 	@echo "  make new-changeset SLUG=<short-topic>  Create a conflict-free changeset fragment under change-logs/unreleased/"
 	@echo "  make worktree AGENT=<name> TOPIC=<t>   Create an isolated git worktree on branch agent/<name>/<t>"
-	@echo "  make test                              Run local Reflect storage tests and MCP stdio demo"
+	@echo "  make test                              Run the TypeScript Reflect test suite"
 	@echo "  make mutate                            Hook for your mutation testing runner (replace in your project)"
 	@echo "  make guards                            Run all guard tests from tests/guards/"
 	@echo "  make ci                                Full CI suite: gate + guards + lessons-check (mirrors GitHub Actions)"
@@ -32,8 +32,7 @@ worktree:
 	@./scripts/verify/new-worktree.sh "$(AGENT)" "$(TOPIC)"
 
 test:
-	@python3 -m unittest discover -s tests
-	@python3 examples/demo.py
+	@npm test
 
 guards:
 	@bash tests/guards/run_all.sh
