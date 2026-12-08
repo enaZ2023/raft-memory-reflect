@@ -103,5 +103,5 @@ export function conversationScope(target: string, run: Run) {
     throw new ReflectError('SCOPE_UNAVAILABLE', 'Raft did not confirm the channel identity and visibility.');
   }
   // The exact source remains distinct from the parent, even at the same visibility.
-  return { id: JSON.stringify([id, target.slice(parent.length)]), channelId: id, visibility };
+  return { id: JSON.stringify([id, target.slice(parent.length)]), channelId: id, visibility, joined: /^Joined: yes$/m.test(output) };
 }

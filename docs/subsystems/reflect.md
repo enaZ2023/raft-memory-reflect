@@ -15,4 +15,6 @@ The evidence is the Raft CLI history text as received, including CLI body annota
 
 The automatic judgment CLI includes a bounded page of same-source decision context with each batch. Its version-checked transaction also saves optional project-rule metadata against the exact revision. The additive SQLite table leaves existing decisions scoped to their original source. See [ADR 0004](../decisions/0004-judgment-context.md).
 
+[Task recall](../../reflect/recall.ts) gates the pilot on the local Agent and project, current Reflect App grant, and a fresh exact-task delivery. It rechecks the original source before listing summaries or opening a revision. The local catalog logs recall outcomes without copying the decision text. See [ADR 0005](../decisions/0005-task-recall.md).
+
 Verification: `npm run typecheck`, `make test`, `make ci` and `node reflect/examples/demo.ts`. The synthetic fixture uses a followed thread absent from configuration to correct the channel decision.

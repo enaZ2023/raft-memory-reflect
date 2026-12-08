@@ -435,6 +435,28 @@ export class Store {
     return this.transaction(() => this.current(day, this.scope), 'DEFERRED');
   }
 
+  projectRules(day: string, channelId: string, ref: string | null) {
+    return this.transaction(() => {
+      const definitions = this.all<ProjectRule & { ref: string; key: string; version: number }>(`
+        SELECT ref,key,version,title,hint,scenario FROM project_rules
+        WHERE scope=? AND channel_id=? AND scenario='code-delivery' AND (? IS NULL OR ref=?)
+        ORDER BY key, version DESC
+      `, this.scope, channelId, ref, ref);
+      if (!definitions.length) return [];
+      const current = new Map(this.current(day, this.scope).decisions.map((row) => [row.key, row]));
+      return definitions.flatMap((rule) => {
+        const decision = current.get(rule.key);
+        if (!decision || decision.version !== rule.version) return [];
+        const { title, hint, scenario, ref } = rule;
+        return [{
+          title, hint, scenario, ref,
+          version: decision.version, value: decision.value, effective: decision.effective,
+          evidence: decision.evidence.map(({ id, source, time }) => ({ id, source, time })),
+        }];
+      });
+    }, 'DEFERRED');
+  }
+
   private historyView(scope: string, key: string | null, limit: number | null) {
     const revisions = this.all<Revision>(`
       SELECT * FROM revisions WHERE scope=? AND (? IS NULL OR key=?) ORDER BY created DESC,rowid DESC LIMIT ?
