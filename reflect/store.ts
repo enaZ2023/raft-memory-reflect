@@ -9,7 +9,15 @@ import type { Evidence, SourceScan } from './raft.ts';
 
 type Source = { source: string; fetched: number; judged: number; checked_at: string | null; judged_at: string | null; gap: string | null; anchor: string | null };
 type Revision = { key: string; version: number; value: string | null; effective: string; reason: string; action: string; created: string; evidence: string; batch: string };
-type ProjectRule = { title: string; hint: string; scenario: 'code-delivery' };
+export type Scenario = 'code-delivery' | 'task-planning';
+type ProjectRule = { title: string; hint: string; scenario: Scenario };
+type RuleReceipt = { key: string; version: number; ref: string | null };
+export type ProjectWrite = { channelId: string; authorize: (event: Evidence, requiresPilot: boolean) => void };
+
+export function recallScenario(value: unknown): Scenario {
+  if (value === 'code-delivery' || value === 'task-planning') return value;
+  return fail('INVALID_INPUT', 'Expected the code-delivery or task-planning scenario.');
+}
 
 type Decision = { action: 'observe' | 'exception'; key: string | null; reason: string; evidence: string[] }
   | { action: 'set' | 'disable'; key: string; value: string | null; effective: string; base: number; reason: string; evidence: string[]; rule?: ProjectRule };
@@ -42,6 +50,13 @@ CREATE TABLE IF NOT EXISTS project_rules (
   channel_id TEXT NOT NULL, title TEXT NOT NULL, hint TEXT NOT NULL, scenario TEXT NOT NULL,
   PRIMARY KEY(scope,key,version), FOREIGN KEY(scope,key,version) REFERENCES revisions(scope,key,version)
 );
+CREATE TABLE IF NOT EXISTS instant_events (
+  scope TEXT NOT NULL, evidence_id TEXT NOT NULL, key TEXT NOT NULL, version INTEGER NOT NULL,
+  PRIMARY KEY(scope,evidence_id,key),
+  FOREIGN KEY(scope,evidence_id) REFERENCES evidence(scope,id),
+  FOREIGN KEY(scope,key,version) REFERENCES revisions(scope,key,version)
+);
+CREATE INDEX IF NOT EXISTS instant_events_revision ON instant_events(scope,key,version);
 CREATE INDEX IF NOT EXISTS project_rules_channel ON project_rules(channel_id,scenario);
 CREATE TABLE IF NOT EXISTS observations (
   scope TEXT NOT NULL REFERENCES scopes(scope), batch TEXT NOT NULL, position INTEGER NOT NULL,
@@ -73,8 +88,7 @@ export function utcToday() {
 function projectRule(value: unknown): ProjectRule {
   const rule = object(value);
   fields(rule, ['title', 'hint', 'scenario']);
-  if (rule.scenario !== 'code-delivery') fail('INVALID_INPUT', 'Expected the code-delivery scenario.');
-  return { title: string(rule.title, 80), hint: string(rule.hint, 160), scenario: rule.scenario };
+  return { title: string(rule.title, 80), hint: string(rule.hint, 160), scenario: recallScenario(rule.scenario) };
 }
 
 function decisions(value: unknown, projectRuleChannel: string | undefined): Decision[] {
@@ -92,15 +106,22 @@ function decisions(value: unknown, projectRuleChannel: string | undefined): Deci
       fields(row, ['action', 'reason', 'evidence'], ['key']);
       return { action: row.action, key: row.key === undefined ? null : string(row.key, 160), reason, evidence };
     }
-    if (row.action !== 'set' && row.action !== 'disable') fail('INVALID_INPUT', 'Unknown decision action.');
-    fields(row, ['action', 'key', 'base', 'effective', 'reason', 'evidence', ...(row.action === 'set' ? ['value'] : [])],
-      row.action === 'set' && projectRuleChannel ? ['rule'] : []);
-    return {
-      action: row.action, key: string(row.key, 160), value: row.action === 'set' ? string(row.value) : null,
-      effective: date(row.effective), base: integer(row.base), reason, evidence,
-      ...(Object.hasOwn(row, 'rule') ? { rule: projectRule(row.rule) } : {}),
-    };
+    return { ...change(row, projectRuleChannel), effective: date(row.effective), evidence };
   });
+}
+
+function change(row: Record<string, unknown>, projectRuleChannel: string | undefined, instant = false):
+  Omit<Extract<Decision, { base: number }>, 'effective' | 'evidence'> {
+  const action = row.action;
+  if (action !== 'set' && action !== 'disable') fail('INVALID_INPUT', 'Unknown rule change.');
+  fields(row, ['action', 'key', 'base', 'reason', ...(instant ? [] : ['effective', 'evidence']),
+    ...(row.action === 'set' ? (instant ? ['value', 'rule'] : ['value']) : [])],
+    !instant && row.action === 'set' && projectRuleChannel ? ['rule'] : []);
+  return {
+    action, key: string(row.key, 160), value: row.action === 'set' ? string(row.value) : null,
+    base: integer(row.base), reason: string(row.reason),
+    ...(Object.hasOwn(row, 'rule') ? { rule: projectRule(row.rule) } : {}),
+  };
 }
 
 export class Store {
@@ -186,9 +207,7 @@ export class Store {
         if (scan.gap || row.source !== scan.source || !uuid.test(row.id) || row.seq <= last || row.seq > scan.through) {
           fail('INVALID_SCAN', 'Source scan is invalid or incomplete.');
         }
-        this.db.prepare('INSERT INTO evidence VALUES (?,?,?,?,?,?,?,?)').run(
-          this.scope, row.id, row.source, row.seq, row.time, row.author, row.kind, row.text,
-        );
+        this.insertEvidence(row);
         anchor = row.id;
         last = row.seq;
       }
@@ -204,6 +223,19 @@ export class Store {
       }
       this.changed();
     });
+  }
+
+  private insertEvidence(row: Evidence) {
+    const inserted = this.db.prepare('INSERT INTO evidence VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(scope,id) DO NOTHING').run(
+      this.scope, row.id, row.source, row.seq, row.time, row.author, row.kind, row.text,
+    );
+    if (inserted.changes) return row;
+    const stored = this.evidence(row.id, this.scope, true);
+    if (!stored || stored.source !== row.source || stored.seq !== row.seq || stored.time !== row.time ||
+        stored.author !== row.author || stored.kind !== row.kind) {
+      fail('EVIDENCE_CONFLICT', 'The imported message identity conflicts with stored evidence.');
+    }
+    return stored;
   }
 
   private pending() {
@@ -224,7 +256,7 @@ export class Store {
     const page = this.all<Evidence>(`
       SELECT e.id,e.source,e.seq,e.time,e.author,e.kind,e.text FROM evidence e
       JOIN sources s USING(scope,source)
-      WHERE e.scope=? AND e.seq>s.judged AND s.gap IS NULL ORDER BY e.seq,e.id LIMIT 25
+      WHERE e.scope=? AND e.seq>s.judged AND e.seq<=s.fetched AND s.gap IS NULL ORDER BY e.seq,e.id LIMIT 25
     `, this.scope);
     if (!page.length) return { batch: null, evidence: [] };
     const batch = randomUUID();
@@ -246,9 +278,13 @@ export class Store {
       const headEvidence = this.references(JSON.parse(head.evidence), this.scope);
       if (!headEvidence) return [];
       const effective = this.one<Revision>(`
-        SELECT * FROM revisions WHERE scope=? AND key=? AND effective<=?
+        SELECT * FROM revisions r WHERE scope=? AND key=? AND effective<=?
+        AND r.version >= COALESCE((
+          SELECT MAX(i.version) FROM instant_events i JOIN revisions v USING(scope,key,version)
+          WHERE i.scope=r.scope AND i.key=r.key AND v.effective<=?
+        ),0)
         ORDER BY effective DESC, version DESC LIMIT 1
-      `, this.scope, head.key, day);
+      `, this.scope, head.key, day, day);
       const evidence = effective ? this.references(JSON.parse(effective.evidence), this.scope) : null;
       const rule = effective && this.one<ProjectRule>(
         'SELECT title,hint,scenario FROM project_rules WHERE scope=? AND key=? AND version=?',
@@ -272,12 +308,16 @@ export class Store {
   }
 
   judgmentActivity(day: string) {
-    return this.transaction(() => ({
-      ...this.nextBatch(), context: this.judgmentContext(day, null),
-    }));
+    return this.transaction(() => {
+      const batch = this.nextBatch();
+      const processed = batch.evidence.flatMap((row) => row ? this.all<{ evidence_id: string; key: string; version: number }>(
+        'SELECT evidence_id,key,version FROM instant_events WHERE scope=? AND evidence_id=? ORDER BY key', this.scope, row.id,
+      ) : []);
+      return { ...batch, processed, context: this.judgmentContext(day, null) };
+    });
   }
 
-  judgmentContextPage(day: string, after: string) {
+  judgmentContextPage(day: string, after: string | null) {
     return this.transaction(() => this.judgmentContext(day, after), 'DEFERRED');
   }
 
@@ -297,15 +337,114 @@ export class Store {
     this.changed();
   }
 
-  submit(token: string, input: unknown, projectRuleChannel?: string): Receipt {
-    const list = decisions(input, projectRuleChannel);
-    const payload = JSON.stringify(list);
+  private appendRevision(token: string, decision: Extract<Decision, { base: number }>,
+    head: Revision | undefined, channelId: string | undefined, now: string) {
+    if ((head?.version ?? 0) !== decision.base) fail('VERSION_CONFLICT', 'Reload memory and use the latest base version.');
+    if (head && !this.references(JSON.parse(head.evidence), this.scope)) {
+      fail('OUT_OF_SCOPE', 'The current revision has unavailable evidence.');
+    }
+    if (decision.action === 'disable' && !head) fail('INVALID_INPUT', 'Only an existing decision can be disabled.');
+    const { key } = decision;
+    const version = decision.base + 1;
+    const ref = decision.rule && channelId ? randomUUID() : null;
+    this.db.prepare('INSERT INTO revisions VALUES (?,?,?,?,?,?,?,?,?,?)').run(
+      this.scope, key, version, decision.value, decision.effective, decision.reason,
+      decision.action, now, JSON.stringify(decision.evidence), token,
+    );
+    if (ref && decision.rule && channelId) {
+      this.db.prepare('INSERT INTO project_rules VALUES (?,?,?,?,?,?,?,?)').run(
+        this.scope, key, version, ref, channelId, decision.rule.title, decision.rule.hint, decision.rule.scenario,
+      );
+    }
+    return { key, version, ref };
+  }
+
+  private projectKey(key: string, channelId: string) {
+    return this.one('SELECT 1 FROM project_rules WHERE scope=? AND key=? AND channel_id=? LIMIT 1', this.scope, key, channelId);
+  }
+
+  private isPilotKey(key: string) {
+    return this.one(`SELECT 1 FROM instant_events WHERE scope=? AND key=?
+      UNION ALL SELECT 1 FROM project_rules WHERE scope=? AND key=? AND scenario='task-planning' LIMIT 1`,
+    this.scope, key, this.scope, key);
+  }
+
+  private latestEvidence(rows: Evidence[], source: string) {
+    return rows.filter((row) => row.source === source).reduce<Evidence | undefined>(
+      (latest, row) => !latest || row.seq > latest.seq ? row : latest, undefined,
+    );
+  }
+
+  private eventRevision(key: string, event: Evidence) {
+    return this.one<RuleReceipt>(`
+      SELECT r.key,r.version,p.ref FROM revisions r
+      LEFT JOIN project_rules p USING (scope,key,version)
+      WHERE r.scope=? AND r.key=? AND EXISTS(SELECT 1 FROM json_each(r.evidence) WHERE value=?)
+      AND NOT EXISTS (
+        SELECT 1 FROM json_each(r.evidence) AS cited JOIN evidence e ON e.scope=r.scope AND e.id=cited.value
+        WHERE e.source=? AND e.seq>?
+      ) ORDER BY r.version DESC LIMIT 1
+    `, this.scope, key, event.id, event.source, event.seq);
+  }
+
+  private staleEvent(head: Revision | undefined, event: Evidence) {
+    if (!head) return false;
+    const previous = this.references(JSON.parse(head.evidence), this.scope);
+    if (!previous) fail('OUT_OF_SCOPE', 'The current revision has unavailable evidence.');
+    const last = this.latestEvidence(previous, event.source);
+    return last !== undefined && last.seq > event.seq;
+  }
+
+  instant(row: Evidence, input: unknown, channelId: string) {
+    if (row.source !== this.binding.conversation || row.kind !== 'human' || !uuid.test(row.id)) {
+      fail('INVALID_EVIDENCE', 'Immediate rules require a verified human message in this exact source.');
+    }
+    if (!Array.isArray(input) || !input.length || input.length > 25) fail('INVALID_INPUT', 'Provide 1–25 rule changes.');
+    const list = input.map((value) => change(object(value), channelId, true));
+    if (new Set(list.map(({ key }) => key)).size !== list.length) fail('INVALID_INPUT', 'Use a distinct key for each rule.');
+    return this.transaction(() => {
+      this.db.prepare('INSERT OR IGNORE INTO sources(scope,source) VALUES (?,?)').run(this.scope, row.source);
+      const source = this.sources()[0];
+      if (source.gap) fail('SCOPE_UNAVAILABLE', 'Refresh must restore the previously unavailable source.');
+      const stored = this.insertEvidence(row);
+      if (stored.text !== row.text) fail('EVIDENCE_CONFLICT', 'The message body changed after import.');
+      const now = new Date().toISOString();
+      let written = false;
+      const changes = list.map((item) => {
+        const head = this.latest(item.key);
+        const project = this.projectKey(item.key, channelId);
+        if (head && !project) fail('RULE_KEY_CONFLICT', 'Use a new key or the key of a rule in this project source.');
+        const prior = this.eventRevision(item.key, row);
+        if (prior) return { ...prior, status: 'already-recorded' as const };
+        if (this.staleEvent(head, row)) fail('STALE_RULE_EVENT', 'A newer message already changed this rule.');
+        const receipt = this.appendRevision(row.id,
+          { ...item, effective: row.time.slice(0, 10), evidence: [row.id] }, head, channelId, now);
+        this.db.prepare('INSERT INTO instant_events VALUES (?,?,?,?)')
+          .run(this.scope, row.id, receipt.key, receipt.version);
+        written = true;
+        return { ...receipt, status: 'recorded' as const };
+      });
+      if (written) this.changed();
+      return { evidence: row, changes };
+    });
+  }
+
+  submit(token: string, input: unknown, projectWrite?: ProjectWrite, acknowledged: string[] = []): Receipt {
+    const projectRuleChannel = projectWrite?.channelId;
+    const list = Array.isArray(input) && !input.length ? [] : decisions(input, projectRuleChannel);
+    const payload = JSON.stringify(acknowledged.length ? { list, acknowledged } : list);
     return this.transaction(() => {
       const replay = this.existingReceipt<Receipt>(token, payload);
       if (replay) return replay;
       const batch = this.pending();
       if (!batch || batch.token !== token) fail('STALE_BATCH', 'Reload activity and judge the new batch.');
-      const covered = new Set<string>();
+      const covered = new Set(acknowledged);
+      for (const id of covered) {
+        if (!batch.ids.includes(id) || !this.one(
+          'SELECT 1 FROM instant_events WHERE scope=? AND evidence_id=? LIMIT 1', this.scope, id,
+        )) fail('INVALID_INPUT', 'Acknowledge only messages with immediate judgments in this batch.');
+      }
+      if (!list.length && !covered.size) fail('INVALID_INPUT', 'Provide a decision for the batch.');
       const revisions: Receipt['revisions'] = [];
       const now = new Date().toISOString();
       for (const [position, decision] of list.entries()) {
@@ -328,26 +467,24 @@ export class Store {
               fail('INVALID_EVIDENCE', 'Durable decisions require human or agent messages.');
             }
             const head = this.latest(decision.key);
-            if ((head?.version ?? 0) !== decision.base) fail('VERSION_CONFLICT', 'Reload memory and use the latest base version.');
-            if (head && !this.references(JSON.parse(head.evidence), this.scope)) {
-              fail('OUT_OF_SCOPE', 'The current revision has unavailable evidence.');
-            }
-            if (decision.action === 'disable' && !head) fail('INVALID_INPUT', 'Only an existing decision can be disabled.');
-            const version = decision.base + 1;
-            this.db.prepare('INSERT INTO revisions VALUES (?,?,?,?,?,?,?,?,?,?)').run(
-              this.scope, decision.key, version, decision.value, decision.effective, decision.reason,
-              decision.action, now, evidence, token,
-            );
-            if (decision.rule && projectRuleChannel) {
-              if (!refs.some((row) => row.kind === 'human' && batch.ids.includes(row.id))) {
-                fail('INVALID_EVIDENCE', 'A project rule requires an explicit human decision in this batch.');
+            const established = projectRuleChannel && this.projectKey(decision.key, projectRuleChannel);
+            const managed = this.isPilotKey(decision.key);
+            if (decision.rule || established || managed) {
+              const event = this.latestEvidence(refs, this.binding.conversation);
+              if (!event || !batch.ids.includes(event.id)) {
+                fail('INVALID_EVIDENCE', 'A project change requires the latest evidence from the exact source and current batch.');
               }
-              this.db.prepare('INSERT INTO project_rules VALUES (?,?,?,?,?,?,?,?)').run(
-                this.scope, decision.key, version, randomUUID(), projectRuleChannel,
-                decision.rule.title, decision.rule.hint, decision.rule.scenario,
-              );
+              if (this.eventRevision(decision.key, event) || this.staleEvent(head, event)) break;
+              if (event.kind !== 'human') fail('INVALID_EVIDENCE', 'A project change requires an explicit human decision.');
+              const requiresPilot = Boolean(managed || decision.rule?.scenario === 'task-planning');
+              if (requiresPilot && !projectWrite) fail('SCOPE_DENIED', 'This rule requires the active project pilot.');
+              projectWrite?.authorize(event, requiresPilot);
+              if (managed && decision.action === 'set' && !decision.rule) {
+                fail('INVALID_INPUT', 'Supply project metadata for the new rule version.');
+              }
             }
-            revisions.push({ key: decision.key, version });
+            const { key, version } = this.appendRevision(token, decision, head, projectRuleChannel, now);
+            revisions.push({ key, version });
             break;
           }
         }
@@ -414,8 +551,15 @@ export class Store {
       ) ORDER BY key
     `, scope);
     const current = this.all<Revision>(`
-      SELECT * FROM revisions r WHERE scope=? AND effective<=? AND NOT EXISTS (
-        SELECT 1 FROM revisions n WHERE n.scope=r.scope AND n.key=r.key AND n.effective<=?
+      WITH effective AS (
+        SELECT * FROM revisions r WHERE scope=? AND effective<=?
+        AND r.version >= COALESCE((
+          SELECT MAX(i.version) FROM instant_events i JOIN revisions v USING(scope,key,version)
+          WHERE i.scope=r.scope AND i.key=r.key AND v.effective<=?
+        ),0)
+      )
+      SELECT * FROM effective r WHERE NOT EXISTS (
+        SELECT 1 FROM effective n WHERE n.key=r.key
         AND (n.effective>r.effective OR (n.effective=r.effective AND n.version>r.version))
       ) ORDER BY key
     `, scope, day, day);
@@ -435,13 +579,13 @@ export class Store {
     return this.transaction(() => this.current(day, this.scope), 'DEFERRED');
   }
 
-  projectRules(day: string, channelId: string, ref: string | null) {
+  projectRules(day: string, channelId: string, scenario: Scenario, ref: string | null) {
     return this.transaction(() => {
       const definitions = this.all<ProjectRule & { ref: string; key: string; version: number }>(`
         SELECT ref,key,version,title,hint,scenario FROM project_rules
-        WHERE scope=? AND channel_id=? AND scenario='code-delivery' AND (? IS NULL OR ref=?)
+        WHERE scope=? AND channel_id=? AND scenario=? AND (? IS NULL OR ref=?)
         ORDER BY key, version DESC
-      `, this.scope, channelId, ref, ref);
+      `, this.scope, channelId, scenario, ref, ref);
       if (!definitions.length) return [];
       const current = new Map(this.current(day, this.scope).decisions.map((row) => [row.key, row]));
       return definitions.flatMap((rule) => {
@@ -451,7 +595,7 @@ export class Store {
         return [{
           title, hint, scenario, ref,
           version: decision.version, value: decision.value, effective: decision.effective,
-          evidence: decision.evidence.map(({ id, source, time }) => ({ id, source, time })),
+          evidence: decision.evidence.map(({ id, source, time, author, text }) => ({ id, source, time, author, text })),
         }];
       });
     }, 'DEFERRED');

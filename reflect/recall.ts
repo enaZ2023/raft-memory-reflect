@@ -8,7 +8,7 @@ import type { Run } from './raft.ts';
 
 type Pilot = Binding['identity'] & { appId: string; channelId: string };
 
-function configuredPilot(root: string, identity: Binding['identity']): Pilot {
+export function configuredPilot(root: string, identity: Binding['identity']): Pilot {
   try {
     const value = object(JSON.parse(readFileSync(join(root, 'recall.json'), 'utf8')));
     fields(value, ['agentId', 'serverId', 'appId', 'channelId']);
@@ -24,7 +24,7 @@ function configuredPilot(root: string, identity: Binding['identity']): Pilot {
   throw new ReflectError('RECALL_DISABLED', 'Scoped recall does not match this Agent and server.');
 }
 
-function appAllowed(appId: string, run: Run) {
+export function appAllowed(appId: string, run: Run) {
   try {
     const result = object(JSON.parse(run(['integration', 'list', '--json'])));
     const apps = object(result.data).mcpApps;
@@ -38,27 +38,42 @@ function appAllowed(appId: string, run: Run) {
   throw new ReflectError('RECALL_DISABLED', 'The Reflect App grant is not ready for this Agent.');
 }
 
-export function recallTarget(root: string, identity: Binding['identity'], header: string, run: Run, now: number) {
+const deliveryPattern = /^\[target=(#[\w.-]+(?::(?:[a-f0-9]{8}|#[1-9]\d*))?) msg=([a-f0-9-]+) time=(\d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ) type=(human|agent|system)\]$/;
+
+export function projectDelivery(root: string, identity: Binding['identity'], header: string, run: Run,
+  now: number, mode: 'recall' | 'instant') {
   const pilot = configuredPilot(root, identity);
   appAllowed(pilot.appId, run);
-  // The trusted runner operator supplies the outer delivery header, never quoted message text.
-  // Raft read-back proves message membership and recency; a copied header is not an attestation.
-  const parsed = /^\[target=(#[\w.-]+:#[1-9]\d*) msg=([a-f0-9-]+) time=(\d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ) type=(human|agent|system)\]$/.exec(header);
+  // The trusted runner supplies the outer header. Raft verifies membership and recency, not turn provenance.
+  const parsed = deliveryPattern.exec(header);
   if (!parsed || !(uuid.test(parsed[2]) || threadId.test(parsed[2]))) {
-    throw new ReflectError('SCOPE_DENIED', 'Use the current Raft task delivery header.');
+    throw new ReflectError('SCOPE_DENIED', 'Use the current Raft delivery header.');
   }
   const [, target, messageId, label, kind] = parsed;
+  if ((mode === 'recall' && !/:#[1-9]\d*$/.test(target)) || (mode === 'instant' && kind !== 'human')) {
+    throw new ReflectError('SCOPE_DENIED', 'Recall needs a task delivery and immediate rules need a human delivery.');
+  }
   const time = Date.parse(label.replace(' ', 'T'));
   if (!Number.isFinite(time) || time > now + 5_000 || time < now - 30 * 60_000) {
-    throw new ReflectError('SCOPE_DENIED', 'The task delivery is outside the current recall window.');
+    throw new ReflectError('SCOPE_DENIED', 'The delivery is outside the current project window.');
   }
   const scope = conversationScope(target, run);
   if (scope.channelId !== pilot.channelId || scope.visibility !== 'public' || !scope.joined) {
-    throw new ReflectError('SCOPE_DENIED', 'The task is outside the enabled public project.');
+    throw new ReflectError('SCOPE_DENIED', 'The delivery is outside the enabled public project.');
   }
   const row = readAnchor(target, messageId, run).rows[0];
   if (row.kind !== kind || row.time !== label.replace(' ', 'T')) {
-    throw new ReflectError('SCOPE_DENIED', 'The task delivery did not match the exact Raft message.');
+    throw new ReflectError('SCOPE_DENIED', 'The delivery did not match the exact Raft message.');
   }
-  return { target, delivery: row.id, channelId: scope.channelId, parent: target.split(':', 1)[0] };
+  return { target, row, scope, delivery: row.id, channelId: scope.channelId, parent: target.split(':', 1)[0] };
+}
+
+export function authorizeRuleAuthor(author: string, run: Run) {
+  const handle = /^(@[\w.-]+)(?: — .+)?$/.exec(author)?.[1];
+  if (!handle) throw new ReflectError('RULE_AUTHOR_UNVERIFIED', 'Raft did not identify this rule author.');
+  const directory = run(['server', 'info', '--humans', '--query', handle.slice(1)]);
+  if (!directory.startsWith('## Server Humans\n') ||
+      !directory.split('\n').some((line) => line === handle + ' (owner)' || line === handle + ' (admin)')) {
+    throw new ReflectError('RULE_AUTHOR_UNVERIFIED', 'Raft did not confirm a server owner or admin as the rule author.');
+  }
 }

@@ -124,7 +124,9 @@ export function historyArgs(source: string) {
 }
 
 export function readAnchor(source: string, id: string, run: Run, limit = 1) {
-  return parsePage(run([...historyArgs(source), '--around', id, '--limit', String(limit)]), source, id);
+  const page = parsePage(run([...historyArgs(source), '--around', id, '--limit', String(limit)]), source, id);
+  if (limit === 1 && page.rows.length !== 1) contract('Raft did not return exactly the requested anchor.');
+  return page;
 }
 
 function seed(source: string, run: Run) {

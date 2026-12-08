@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { closeSync, constants, fchmodSync, fstatSync, openSync, realpathSync } from 'node:fs';
+import { closeSync, constants, existsSync, fchmodSync, fstatSync, openSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fields, object, ReflectError, string, threadId, uuid } from './config.ts';
@@ -7,11 +7,14 @@ import type { Binding } from './config.ts';
 import { errorInfo } from './errors.ts';
 import { exportStatus } from './overview.ts';
 import { conversationScope, conversationTarget, discoverParticipation } from './participation.ts';
-import { recallTarget } from './recall.ts';
+import { appAllowed, authorizeRuleAuthor, configuredPilot, projectDelivery } from './recall.ts';
 import { readAnchor, readIdentity, runRaft, scan } from './raft.ts';
 import type { Run } from './raft.ts';
 import { call } from './service.ts';
-import { Store, utcToday, workspaceDirectory } from './store.ts';
+import { recallScenario, Store, utcToday, workspaceDirectory } from './store.ts';
+import type { Scenario } from './store.ts';
+
+type ProjectDelivery = ReturnType<typeof projectDelivery>;
 
 type Source = {
   target: string;
@@ -68,12 +71,17 @@ class Catalog {
     return this.db.prepare('SELECT * FROM sources WHERE target=?').get(target) as Source | undefined;
   }
 
-  audit(trace: string, task: string | null, delivery: string | null, action: string,
+  audit(trace: string, task: string | null, delivery: string | null, action: string, scenario: Scenario | null,
     generation: number | null, hits: number, ref: string | null, version: number | null, outcome: string) {
     this.db.prepare('INSERT INTO recall_audit VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(
-      trace, new Date().toISOString(), task, delivery, action, 'code-delivery',
+      trace, new Date().toISOString(), task, delivery, action, scenario ?? 'invalid',
       generation, hits, ref, version, outcome,
     );
+  }
+
+  register(source: Source) {
+    this.db.prepare('INSERT INTO sources VALUES(?,?,?,?,?,?) ON CONFLICT(target) DO NOTHING')
+      .run(source.target, source.scope, source.visibility, source.anchor, source.checked, source.gap);
   }
 
   save(source: Source) {
@@ -141,7 +149,7 @@ export class AutomaticReflect {
       try {
         const checkpoint = store.sources()[0];
         const from = checkpoint?.fetched ?? 0;
-        const read = scan(target, from, this.run, checkpoint?.anchor ?? found.get(target));
+        const read = scan(target, from, this.run, checkpoint?.anchor ?? previous?.anchor ?? found.get(target));
         store.import(read);
         const entry = { target, scope: scope.id, visibility: scope.visibility, checked: read.checkedAt,
           anchor: store.sources()[0]?.anchor ?? null, gap: read.gap };
@@ -197,78 +205,139 @@ export class AutomaticReflect {
       if (command === 'history') {
         fields(args, ['key']);
       }
-      return call(store, command, args, scope.visibility === 'public' ? scope.channelId : undefined);
+      const verified = new Set<string>();
+      return call(store, command, args, scope.visibility === 'public' ? {
+        channelId: scope.channelId,
+        authorize: (event, requiresPilot) => {
+          if (verified.has(event.id)) return;
+          if (!requiresPilot && !existsSync(join(this.root, 'recall.json'))) return;
+          const pilot = configuredPilot(this.root, this.identity);
+          if (!requiresPilot && pilot.channelId !== scope.channelId) return;
+          if (pilot.channelId !== scope.channelId || !scope.joined) {
+            throw new ReflectError('SCOPE_DENIED', 'This rule is outside the enabled public project.');
+          }
+          appAllowed(pilot.appId, this.run);
+          const live = readAnchor(event.source, event.id, this.run).rows[0];
+          if (live.kind !== 'human' || live.author !== event.author || live.time !== event.time || live.text !== event.text) {
+            throw new ReflectError('INVALID_EVIDENCE', 'The stored decision message no longer matches Raft.');
+          }
+          authorizeRuleAuthor(live.author, this.run);
+          verified.add(event.id);
+        },
+      } : undefined);
     } finally {
       store.close();
     }
   }
 
-  private availableRules(context: ReturnType<typeof recallTarget>, day: string, ref: string | null) {
+  instant(header: string, command: string, input: unknown, now = Date.now()) {
+    if (command !== 'context' && command !== 'submit') throw new ReflectError('USAGE', 'Use instant context or submit.');
+    const args = object(input);
+    fields(args, command === 'submit' ? ['changes'] : [], command === 'context' ? ['after'] : []);
+    const { target, row, scope } = projectDelivery(this.root, this.identity, header, this.run, now, 'instant');
+    authorizeRuleAuthor(row.author, this.run);
+    const known = this.catalog.source(target);
+    if (known && (known.scope !== scope.id || known.gap)) {
+      throw new ReflectError('SCOPE_UNAVAILABLE', 'Refresh must restore the previously unavailable source.');
+    }
+    const store = this.store(target, scope.id);
+    try {
+      if (command === 'context') {
+        const after = args.after === undefined ? null : string(args.after, 160);
+        const day = new Date(now).toISOString().slice(0, 10);
+        return { replyTarget: target, context: store.judgmentContextPage(day, after) };
+      }
+      const result = store.instant(row, args.changes, scope.channelId);
+      this.catalog.register({ target, scope: scope.id, visibility: scope.visibility, anchor: row.id,
+        checked: new Date().toISOString(), gap: null });
+      return { replyTarget: target, ...result };
+    } finally {
+      store.close();
+    }
+  }
+
+  private availableRules(context: ProjectDelivery, day: string, scenario: Scenario, ref: string | null) {
     const { channelId, parent } = context;
     const candidates = this.catalog.sources().filter((source) =>
       source.visibility === 'public' && (source.target === parent || source.target.startsWith(parent + ':')));
     let generation: number | null = null;
-    let unavailable = 0;
+    const gaps = new Set<string>();
+    if (!candidates.length) gaps.add('NO_CATALOG_COVERAGE');
     const rules = candidates.flatMap((source) => {
       try {
         const { store, scope } = this.currentStore(source.target);
         try {
           if (scope.channelId !== channelId || scope.visibility !== 'public' || !scope.joined) {
-            unavailable++;
+            gaps.add('SOURCE_SCOPE_CHANGED');
             return [];
           }
+          const checkpoint = store.sources()[0];
+          if (checkpoint?.gap) gaps.add('SCOPE_UNAVAILABLE');
+          if (!checkpoint?.fetched) gaps.add('SOURCE_NOT_SCANNED');
           generation = store.generation();
-          return store.projectRules(day, channelId, ref);
+          return store.projectRules(day, channelId, scenario, ref);
         } finally {
           store.close();
         }
       } catch (error) {
         if (error instanceof ReflectError && error.code === 'SCOPE_UNAVAILABLE') {
-          unavailable++;
+          gaps.add(error.code);
           return [];
         }
         throw error;
       }
     });
-    return { generation, rules, unavailable };
+    return { generation, rules, gaps: [...gaps] };
   }
 
   recall(header: string, command: string, input: unknown, now = Date.now()) {
     if (command !== 'index' && command !== 'detail') throw new ReflectError('USAGE', 'Use recall index or detail.');
     const args = object(input);
     const trace = randomUUID();
-    let context: ReturnType<typeof recallTarget> | undefined;
+    let context: ProjectDelivery | undefined;
+    let scenario: Scenario | null = null;
     let indexGeneration: number | null = null;
     let hasCoverageGap = false;
     try {
-      fields(args, command === 'detail' ? ['ref'] : [], command === 'index' ? ['keyword'] : []);
+      fields(args, command === 'detail' ? ['ref'] : [], command === 'index' ? ['keyword', 'scenario'] : ['scenario']);
+      scenario = args.scenario === undefined ? 'code-delivery' : recallScenario(args.scenario);
       const ref = command === 'detail' ? string(args.ref, 36) : null;
       if (ref && !uuid.test(ref)) throw new ReflectError('INVALID_INPUT', 'Expected a recall reference.');
       const keyword = args.keyword === undefined ? '' : string(args.keyword, 120).toLowerCase();
-      context = recallTarget(this.root, this.identity, header, this.run, now);
+      context = projectDelivery(this.root, this.identity, header, this.run, now, 'recall');
       const { target, delivery } = context;
       const day = new Date(now).toISOString().slice(0, 10);
-      const { generation, rules, unavailable } = this.availableRules(context, day, ref);
+      const { generation, rules, gaps } = this.availableRules(context, day, scenario, ref);
       indexGeneration = generation;
-      hasCoverageGap = unavailable > 0;
+      hasCoverageGap = gaps.length > 0;
       if (command === 'detail') {
         const rule = rules[0];
-        if (!rule) throw new ReflectError('RECALL_NOT_FOUND', 'The referenced revision is no longer available here.');
-        this.catalog.audit(trace, target, delivery, command, generation, 1, rule.ref, rule.version, 'hit');
-        return { replyTarget: target, trace, rule };
+        if (!rule) {
+          const reason = gaps.length ? ' Coverage gaps: ' + gaps.join(', ') + '.' : '';
+          throw new ReflectError('RECALL_NOT_FOUND', 'The referenced revision is no longer available here.' + reason);
+        }
+        const evidence = rule.evidence.map((saved) => {
+          const live = readAnchor(saved.source, saved.id, this.run).rows[0];
+          if (live.time !== saved.time || live.author !== saved.author || live.text !== saved.text) {
+            throw new ReflectError('RECALL_EVIDENCE_CHANGED', 'The rule evidence no longer matches Raft.');
+          }
+          return { id: live.id, source: live.source, time: live.time, author: live.author, text: live.text };
+        });
+        this.catalog.audit(trace, target, delivery, command, scenario, generation, 1, rule.ref, rule.version, 'hit');
+        return { replyTarget: target, trace, coverageGaps: gaps, rule: { ...rule, evidence } };
       }
       const matches = rules.filter((rule) =>
         [rule.title, rule.hint].some((value) => value.toLowerCase().includes(keyword)));
       const items = matches.slice(0, 20).map(({ title, hint, scenario, ref }) => ({ title, hint, scenario, ref }));
       const outcome = items.length ? 'hit' : 'miss';
-      this.catalog.audit(trace, target, delivery, command, generation, items.length, null, null,
+      this.catalog.audit(trace, target, delivery, command, scenario, generation, items.length, null, null,
         hasCoverageGap ? outcome + '_partial' : outcome);
-      return { replyTarget: target, trace, items, incomplete: hasCoverageGap, truncated: matches.length > items.length };
+      return { replyTarget: target, trace, items, coverageGaps: gaps, incomplete: hasCoverageGap, truncated: matches.length > items.length };
     } catch (error) {
       const status = errorInfo(error).code;
-      this.catalog.audit(trace, context?.target ?? null, context?.delivery ?? null, command, indexGeneration, 0, null, null,
+      this.catalog.audit(trace, context?.target ?? null, context?.delivery ?? null, command, scenario, indexGeneration, 0, null, null,
         hasCoverageGap ? status + '_PARTIAL' : status);
-      throw error;
+      throw new ReflectError(status, errorInfo(error).message + ' Recall trace: ' + trace + '.');
     }
   }
 
@@ -305,11 +374,15 @@ function main() {
       console.log(JSON.stringify(auto.refresh()));
       return;
     }
-    if (!value || !command || !['judge', 'query', 'recall'].includes(mode)) {
-      throw new ReflectError('USAGE', 'Use automatic.ts refresh, judge TARGET COMMAND [JSON], query DELIVERY COMMAND [JSON], or recall DELIVERY index|detail [JSON].');
+    if (!value || !command || !['judge', 'query', 'recall', 'instant'].includes(mode)) {
+      throw new ReflectError('USAGE', 'Use automatic.ts refresh, judge TARGET COMMAND [JSON], query DELIVERY COMMAND [JSON], recall DELIVERY index|detail [JSON], or instant DELIVERY context|submit [JSON].');
     }
     const input = json === undefined ? {} : object(JSON.parse(json));
     if (command === 'activity') fields(input, []);
+    if (mode === 'instant') {
+      console.log(JSON.stringify(auto.instant(value, command, input)));
+      return;
+    }
     if (mode === 'recall') {
       console.log(JSON.stringify(auto.recall(value, command, input)));
       return;
