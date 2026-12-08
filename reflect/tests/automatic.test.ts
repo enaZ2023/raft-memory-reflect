@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 import type { Store } from '../store.ts';
 import test from 'node:test';
 import { AutomaticReflect } from '../automatic.ts';
@@ -291,5 +293,39 @@ test('a new task recalls only effective project rules and rechecks permission be
     assert.doesNotMatch(JSON.stringify(audit.prepare('SELECT * FROM recall_audit').all()), /HARBOR-REVIEW-PRIVATE|附 PR/);
   } finally {
     audit.close();
+  }
+});
+
+test('automatic refresh runs through a symbolic link to the CLI entry', (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'reflect-entry-test-')));
+  t.after(() => rmSync(root, { recursive: true }));
+  const entry = fileURLToPath(new URL('../automatic.ts', import.meta.url));
+  const alias = join(root, 'automatic.ts');
+  symlinkSync(entry, alias);
+  writeFileSync(join(root, 'raft'), `#!/bin/sh
+case "$1 $2" in
+  'auth whoami') printf '%s\\n' '${JSON.stringify({
+    ok: true, data: { agentId: identity.agentId, serverConfirmed: true, server: { id: identity.serverId } },
+  })}' ;;
+  'profile show') printf '%s\\n' '- Type: agent' '- Handle: @test-agent' ;;
+  'message search') printf '%s\\n' 'No results.' ;;
+  'thread list') printf '%s\\n' 'No followed threads.' ;;
+  'task list')
+    case "$3" in
+      --following) printf '%s\\n' '## Task conversations you follow on this server (0)' ;;
+      --mine) printf '%s\\n' '## My assigned tasks on this server (status=all)' ;;
+    esac ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+  for (const path of [entry, alias]) {
+    const child = spawnSync(process.execPath, [path, 'refresh'], {
+      env: { PATH: root, HOME: root, SLOCK_CURRENT_WORKSPACE_PATH: root },
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    assert.equal(child.status, 0, child.stderr);
+    assert.ok(child.stdout.trim(), 'Refresh must emit its report even through a symlink');
+    assert.deepEqual(JSON.parse(child.stdout), { discoveryGaps: [], sources: [] });
   }
 });
