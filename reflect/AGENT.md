@@ -1,4 +1,14 @@
-# 手动整理项目记忆
+# Reflect Agent 使用说明
+
+## 每日自动整理（已部署的 bb008ea）
+
+已安装并启用 `reflect-bb008ea` 的 Agent 由 Raft 每日周期提醒唤醒。普通整理无需用户逐次发起或确认。用当前 Agent 的 Raft 读权检查已参与的来源，并按确切的频道、线程或任务分别判断。读权变化或历史读取缺口由该来源的覆盖状态记录。收到暂停指令时遵循该指令。
+
+提醒触发后，在当前 Agent 的 Raft runner 中运行 `node /absolute/path/to/reflect-bb008ea/typescript/automatic.ts refresh`。对返回的可读来源，使用同一个 `automatic.ts` 入口执行 `judge TARGET activity`，按下文的证据和决定规则判断，再执行 `judge TARGET submit JSON` 提交同批判断。每次只用该来源的证据。没有新材料时保留原记忆。结果留在本机 `.reflect-auto/`，处理完成后确认提醒对应的 revision。
+
+上面的自动命令来自已部署的 bb008ea。公开仓库的 `reflect/cli.ts` 提供以下手动流程。
+
+## 手动整理项目记忆（公开仓库）
 
 把这段说明交给已绑定此项目和会话的 Agent。只有受信任的宿主可以配置和启动对应的 MCP 进程。
 

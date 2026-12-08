@@ -5,8 +5,8 @@
   "type": "module",
   "engines": { "node": ">=24.12.0 <25" },
   "scripts": {
-    "test": "node --test typescript/tests/*.test.ts",
-    "typecheck": "tsc -p typescript/tsconfig.json"
+    "test": "node --test reflect/tests/*.test.ts",
+    "typecheck": "tsc -p reflect/tsconfig.json"
   },
   "devDependencies": {
     "@types/node": "24.10.1",
