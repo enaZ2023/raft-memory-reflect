@@ -9,8 +9,10 @@ import type { Evidence, SourceScan } from './raft.ts';
 
 type Source = { source: string; fetched: number; judged: number; checked_at: string | null; judged_at: string | null; gap: string | null; anchor: string | null };
 type Revision = { key: string; version: number; value: string | null; effective: string; reason: string; action: string; created: string; evidence: string; batch: string };
+type ProjectRule = { title: string; hint: string; scenario: 'code-delivery' };
+
 type Decision = { action: 'observe' | 'exception'; key: string | null; reason: string; evidence: string[] }
-  | { action: 'set' | 'disable'; key: string; value: string | null; effective: string; base: number; reason: string; evidence: string[] };
+  | { action: 'set' | 'disable'; key: string; value: string | null; effective: string; base: number; reason: string; evidence: string[]; rule?: ProjectRule };
 type Receipt = { batch: string; revisions: { key: string; version: number }[] };
 
 const create = `
@@ -35,6 +37,12 @@ CREATE TABLE IF NOT EXISTS revisions (
   effective TEXT NOT NULL, reason TEXT NOT NULL, action TEXT NOT NULL, created TEXT NOT NULL,
   evidence TEXT NOT NULL, batch TEXT NOT NULL, PRIMARY KEY(scope,key,version)
 );
+CREATE TABLE IF NOT EXISTS project_rules (
+  scope TEXT NOT NULL, key TEXT NOT NULL, version INTEGER NOT NULL, ref TEXT NOT NULL UNIQUE,
+  channel_id TEXT NOT NULL, title TEXT NOT NULL, hint TEXT NOT NULL, scenario TEXT NOT NULL,
+  PRIMARY KEY(scope,key,version), FOREIGN KEY(scope,key,version) REFERENCES revisions(scope,key,version)
+);
+CREATE INDEX IF NOT EXISTS project_rules_channel ON project_rules(channel_id,scenario);
 CREATE TABLE IF NOT EXISTS observations (
   scope TEXT NOT NULL REFERENCES scopes(scope), batch TEXT NOT NULL, position INTEGER NOT NULL,
   key TEXT, action TEXT NOT NULL, reason TEXT NOT NULL, evidence TEXT NOT NULL, created TEXT NOT NULL,
@@ -62,7 +70,14 @@ export function utcToday() {
   return new Date().toISOString().slice(0, 10);
 }
 
-function decisions(value: unknown): Decision[] {
+function projectRule(value: unknown): ProjectRule {
+  const rule = object(value);
+  fields(rule, ['title', 'hint', 'scenario']);
+  if (rule.scenario !== 'code-delivery') fail('INVALID_INPUT', 'Expected the code-delivery scenario.');
+  return { title: string(rule.title, 80), hint: string(rule.hint, 160), scenario: rule.scenario };
+}
+
+function decisions(value: unknown, projectRuleChannel: string | undefined): Decision[] {
   if (!Array.isArray(value) || !value.length || value.length > 25) fail('INVALID_INPUT', 'Provide 1–25 decisions.');
   return value.map((raw) => {
     const row = object(raw);
@@ -78,10 +93,12 @@ function decisions(value: unknown): Decision[] {
       return { action: row.action, key: row.key === undefined ? null : string(row.key, 160), reason, evidence };
     }
     if (row.action !== 'set' && row.action !== 'disable') fail('INVALID_INPUT', 'Unknown decision action.');
-    fields(row, ['action', 'key', 'base', 'effective', 'reason', 'evidence', ...(row.action === 'set' ? ['value'] : [])]);
+    fields(row, ['action', 'key', 'base', 'effective', 'reason', 'evidence', ...(row.action === 'set' ? ['value'] : [])],
+      row.action === 'set' && projectRuleChannel ? ['rule'] : []);
     return {
       action: row.action, key: string(row.key, 160), value: row.action === 'set' ? string(row.value) : null,
       effective: date(row.effective), base: integer(row.base), reason, evidence,
+      ...(Object.hasOwn(row, 'rule') ? { rule: projectRule(row.rule) } : {}),
     };
   });
 }
@@ -201,20 +218,67 @@ export class Store {
     `, scope, id, Number(includeUnavailable));
   }
 
+  private nextBatch() {
+    const pending = this.pending();
+    if (pending) return { batch: pending.token, evidence: pending.ids.map((id) => this.evidence(id)) };
+    const page = this.all<Evidence>(`
+      SELECT e.id,e.source,e.seq,e.time,e.author,e.kind,e.text FROM evidence e
+      JOIN sources s USING(scope,source)
+      WHERE e.scope=? AND e.seq>s.judged AND s.gap IS NULL ORDER BY e.seq,e.id LIMIT 25
+    `, this.scope);
+    if (!page.length) return { batch: null, evidence: [] };
+    const batch = randomUUID();
+    this.db.prepare('INSERT INTO batches VALUES (?,?,?)').run(this.scope, batch, JSON.stringify(page.map((row) => row.id)));
+    return { batch, evidence: page };
+  }
+
   activity() {
-    return this.transaction(() => {
-      const pending = this.pending();
-      if (pending) return { batch: pending.token, evidence: pending.ids.map((id) => this.evidence(id)) };
-      const page = this.all<Evidence>(`
-        SELECT e.id,e.source,e.seq,e.time,e.author,e.kind,e.text FROM evidence e
-        JOIN sources s USING(scope,source)
-        WHERE e.scope=? AND e.seq>s.judged AND s.gap IS NULL ORDER BY e.seq,e.id LIMIT 25
-      `, this.scope);
-      if (!page.length) return { batch: null, evidence: [] };
-      const batch = randomUUID();
-      this.db.prepare('INSERT INTO batches VALUES (?,?,?)').run(this.scope, batch, JSON.stringify(page.map((row) => row.id)));
-      return { batch, evidence: page };
+    return this.transaction(() => this.nextBatch());
+  }
+
+  private judgmentContext(day: string, after: string | null) {
+    const heads = this.all<Revision>(`
+      SELECT * FROM revisions r WHERE scope=? AND (? IS NULL OR key>?) AND NOT EXISTS (
+        SELECT 1 FROM revisions n WHERE n.scope=r.scope AND n.key=r.key AND n.version>r.version
+      ) ORDER BY key LIMIT 21
+    `, this.scope, after, after);
+    const rows = heads.slice(0, 20).flatMap((head) => {
+      const headEvidence = this.references(JSON.parse(head.evidence), this.scope);
+      if (!headEvidence) return [];
+      const effective = this.one<Revision>(`
+        SELECT * FROM revisions WHERE scope=? AND key=? AND effective<=?
+        ORDER BY effective DESC, version DESC LIMIT 1
+      `, this.scope, head.key, day);
+      const evidence = effective ? this.references(JSON.parse(effective.evidence), this.scope) : null;
+      const rule = effective && this.one<ProjectRule>(
+        'SELECT title,hint,scenario FROM project_rules WHERE scope=? AND key=? AND version=?',
+        this.scope, effective.key, effective.version,
+      );
+      return [{
+        key: head.key,
+        base: head.version,
+        headEvidence: headEvidence.map((item) => item.id),
+        effective: effective && evidence ? {
+          version: effective.version,
+          day: effective.effective,
+          active: effective.value !== null,
+          summary: effective.value?.slice(0, 250) ?? null,
+          evidence: evidence.map((item) => item.id),
+          rule: rule ? { ...rule } : null,
+        } : null,
+      }];
     });
+    return { asOf: day, rows, next: heads.length > 20 ? heads[19].key : null };
+  }
+
+  judgmentActivity(day: string) {
+    return this.transaction(() => ({
+      ...this.nextBatch(), context: this.judgmentContext(day, null),
+    }));
+  }
+
+  judgmentContextPage(day: string, after: string) {
+    return this.transaction(() => this.judgmentContext(day, after), 'DEFERRED');
   }
 
   private latest(key: string) {
@@ -233,8 +297,8 @@ export class Store {
     this.changed();
   }
 
-  submit(token: string, input: unknown): Receipt {
-    const list = decisions(input);
+  submit(token: string, input: unknown, projectRuleChannel?: string): Receipt {
+    const list = decisions(input, projectRuleChannel);
     const payload = JSON.stringify(list);
     return this.transaction(() => {
       const replay = this.existingReceipt<Receipt>(token, payload);
@@ -274,6 +338,15 @@ export class Store {
               this.scope, decision.key, version, decision.value, decision.effective, decision.reason,
               decision.action, now, evidence, token,
             );
+            if (decision.rule && projectRuleChannel) {
+              if (!refs.some((row) => row.kind === 'human' && batch.ids.includes(row.id))) {
+                fail('INVALID_EVIDENCE', 'A project rule requires an explicit human decision in this batch.');
+              }
+              this.db.prepare('INSERT INTO project_rules VALUES (?,?,?,?,?,?,?,?)').run(
+                this.scope, decision.key, version, randomUUID(), projectRuleChannel,
+                decision.rule.title, decision.rule.hint, decision.rule.scenario,
+              );
+            }
             revisions.push({ key: decision.key, version });
             break;
           }

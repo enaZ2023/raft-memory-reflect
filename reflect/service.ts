@@ -58,7 +58,7 @@ function requestId(value: unknown) {
   return id;
 }
 
-export function call(store: Store, name: string, raw: unknown) {
+export function call(store: Store, name: string, raw: unknown, projectRuleChannel?: string) {
   const input = object(raw);
   if (name === 'refresh') {
     fields(input, []);
@@ -78,7 +78,7 @@ export function call(store: Store, name: string, raw: unknown) {
   }
   if (name === 'submit') {
     fields(input, ['batch', 'decisions']);
-    return { ...store.submit(requestId(input.batch), input.decisions), page: exportStatus(store) };
+    return { ...store.submit(requestId(input.batch), input.decisions, projectRuleChannel), page: exportStatus(store) };
   }
   if (name === 'revert') {
     fields(input, ['requestId', 'key', 'base', 'reason']);

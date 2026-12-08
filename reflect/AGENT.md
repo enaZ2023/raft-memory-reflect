@@ -6,6 +6,10 @@
 
 提醒触发后，在当前 Agent 的 Raft runner 中运行 `node /absolute/checkout/reflect/automatic.ts refresh`。对返回的可读来源，使用同一个 `automatic.ts` 入口执行 `judge TARGET activity`，按下文的证据和决定规则判断，再执行 `judge TARGET submit JSON` 提交同批判断。每次只用该来源的证据。没有新材料时保留原记忆。结果留在本机 `.reflect-auto/`，处理完成后确认提醒对应的 revision。
 
+每个 `judge TARGET activity` 响应同时附上同一来源的 `context`。先对照已有键、最新基础版本 `base`、生效版本和证据 ID。若返回 `context.next`，用 `judge TARGET context '{"after":"返回的键"}'` 继续读取。需要看全文和理由时，用 `judge TARGET history '{"key":"对应的键"}'`。只有明确更正才沿同一键追加版本。重申记为 `observe`，一次性安排记为 `exception`，模糊或相互冲突的证据先记观察。遇到 `VERSION_CONFLICT`，重读批次和当前版本后再判断。
+
+只有公开项目里，当前批次有人明确决定今后项目的代码交付规则时，才为 `set` 附加 `rule`，例如 `{"title":"代码交付","hint":"核对交付材料","scenario":"code-delivery"}`。标题和提示只概括公开规则。旧记录、转述、助手提案和一次性安排保持精确会话范围。每个更正后的有效版本都要重新判断是否继续适用于整个项目。
+
 若需在原会话应答明确的查询，使用 `automatic.ts query DELIVERY_HEADER memory` 或 `history`。只使用当前真实 Raft 投递头，并仅回复命令返回的精确会话。
 
 ## 手动整理项目记忆（公开仓库）
