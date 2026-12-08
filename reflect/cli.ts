@@ -79,7 +79,7 @@ async function main() {
   const [flag, config, command, argument, ...extra] = process.argv.slice(2);
   if (flag !== '--config' || !config || extra.length ||
       !['serve', 'refresh', 'activity', 'memory', 'history', 'submit', 'revert', 'export'].includes(command)) {
-    throw new ReflectError('USAGE', 'node typescript/cli.ts --config PATH serve|refresh|activity|memory|history|submit|revert|export [JSON]');
+    throw new ReflectError('USAGE', 'node reflect/cli.ts --config PATH serve|refresh|activity|memory|history|submit|revert|export [JSON]');
   }
   const setup = loadConfig(config);
   const identity = readIdentity(runRaft);
