@@ -1,0 +1,11 @@
+# ADR 0005 — Load a scoped index before reviewing code delivery
+
+Neutree [generates an index snapshot][workspace-config] for attached stores, [places it in the startup prompt][startup], and [directs agents to recover relevant facts][recall] before important work. On Raft Computer 1.53.0, the manual documents persistent Agent instructions, while the Reflect MCP App presents request and status operations. No task-start injection hook has been verified. The pilot uses persistent work instructions and a local CLI call before the Agent makes a code delivery judgment. The actual first call in a new task and a switch in a long session must be verified with Patrick's pilot.
+
+The runner is a trusted local caller. The operator copies the outer Raft delivery header from the current turn. Exact history read-back verifies message ID, timestamp, type, freshness and conversation. It cannot attest which turn supplied an otherwise valid copied header. The pilot requires an allowlisted public project, a current joined channel receipt, a confirmed local Agent/server identity and a live granted/ready Reflect App. The pilot permits public-channel project candidates whose exact source is still readable. Private channels, joint channels, DMs and a different channel ID fail the audience check. No static index file carries a project title into a different task.
+
+Every list or detail read checks access again. The index is rebuilt from currently effective revisions and contains short labels and opaque revision references. Superseded and unavailable versions cannot be opened by an old reference. The audit links a local trace ID to the verified delivery, generation and revision without recording query terms or decision text. Manual and automated collection continue to use their existing permissions. The App grant check gates this pilot independently of the Raft reminder.
+
+[workspace-config]: https://github.com/neutree-ai/agent-platform/blob/769b66258477b124f4dd4ee1c0f1ff9a38b9d638/control-plane/src/routes/workspace/config.ts#L76-L85
+[startup]: https://github.com/neutree-ai/agent-platform/blob/769b66258477b124f4dd4ee1c0f1ff9a38b9d638/internal/platform-prompt/prompt.md#L19-L35
+[recall]: https://github.com/neutree-ai/agent-platform/blob/769b66258477b124f4dd4ee1c0f1ff9a38b9d638/internal/agent-skills/platform/__platform__/reference/memory.md#L27-L36

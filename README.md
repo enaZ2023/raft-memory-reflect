@@ -8,6 +8,10 @@ Reflect 帮助 Raft Agent 记住项目决定。你可以查到某天采用的决
 
 从 bb008ea 更新时使用同一 Raft Agent 工作区，并把提醒运行说明中的入口从安装包内的 `typescript/automatic.ts` 更新为新检出的 `reflect/automatic.ts`。旧安装继续使用旧路径。Raft MCP App 的访问开关与本机提醒分开管理。暂停自动整理时，需明确暂停本机工作指引和提醒。
 
+### 代码交付验收试点
+
+为一个 Agent 和一个公开项目配置回查后，Agent 在代码交付验收时可以读取同项目明确适用于后续工作的有效规则，先看短索引，再按引用展开正文。每次都重新核对当前任务、Reflect App 授权和来源读权。试点使用 [持久工作指引](reflect/AGENT.md#代码交付时主动回查)，由 Agent 在收到任务消息后调用本机命令。
+
 ## 快速开始（公开仓库的手动入口）
 
 先安装 Node.js 24（最低 24.12.0）。实测环境为 macOS arm64、Node.js **24.22.3**、内置 `node:sqlite`（SQLite **3.54.1**）和 Raft CLI/Computer **1.53.0**。运行无需 npm 依赖。开发者可运行 `npm ci && npm run typecheck && make test`。

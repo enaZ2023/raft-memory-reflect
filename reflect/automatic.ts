@@ -1,12 +1,13 @@
+import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fchmodSync, fstatSync, openSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { pathToFileURL } from 'node:url';
 import { fields, object, ReflectError, string, threadId, uuid } from './config.ts';
 import type { Binding } from './config.ts';
 import { errorInfo } from './errors.ts';
 import { exportStatus } from './overview.ts';
 import { conversationScope, conversationTarget, discoverParticipation } from './participation.ts';
+import { recallTarget } from './recall.ts';
 import { readAnchor, readIdentity, runRaft, scan } from './raft.ts';
 import type { Run } from './raft.ts';
 import { call } from './service.ts';
@@ -41,6 +42,10 @@ class Catalog {
           target TEXT PRIMARY KEY, scope TEXT NOT NULL, visibility TEXT NOT NULL,
           anchor TEXT, checked TEXT NOT NULL, gap TEXT
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS recall_audit (
+          trace TEXT PRIMARY KEY, time TEXT NOT NULL, task TEXT, delivery TEXT, action TEXT NOT NULL,
+          scenario TEXT NOT NULL, generation INTEGER, hits INTEGER NOT NULL, ref TEXT, version INTEGER, outcome TEXT NOT NULL
+        ) STRICT;
       `);
       const binding = JSON.stringify([identity.serverId, identity.agentId]);
       this.db.prepare('INSERT OR IGNORE INTO owner VALUES(1,?)').run(binding);
@@ -61,6 +66,14 @@ class Catalog {
 
   source(target: string) {
     return this.db.prepare('SELECT * FROM sources WHERE target=?').get(target) as Source | undefined;
+  }
+
+  audit(trace: string, task: string | null, delivery: string | null, action: string,
+    generation: number | null, hits: number, ref: string | null, version: number | null, outcome: string) {
+    this.db.prepare('INSERT INTO recall_audit VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(
+      trace, new Date().toISOString(), task, delivery, action, 'code-delivery',
+      generation, hits, ref, version, outcome,
+    );
   }
 
   save(source: Source) {
@@ -190,6 +203,75 @@ export class AutomaticReflect {
     }
   }
 
+  private availableRules(context: ReturnType<typeof recallTarget>, day: string, ref: string | null) {
+    const { channelId, parent } = context;
+    const candidates = this.catalog.sources().filter((source) =>
+      source.visibility === 'public' && (source.target === parent || source.target.startsWith(parent + ':')));
+    let generation: number | null = null;
+    let unavailable = 0;
+    const rules = candidates.flatMap((source) => {
+      try {
+        const { store, scope } = this.currentStore(source.target);
+        try {
+          if (scope.channelId !== channelId || scope.visibility !== 'public' || !scope.joined) {
+            unavailable++;
+            return [];
+          }
+          generation = store.generation();
+          return store.projectRules(day, channelId, ref);
+        } finally {
+          store.close();
+        }
+      } catch (error) {
+        if (error instanceof ReflectError && error.code === 'SCOPE_UNAVAILABLE') {
+          unavailable++;
+          return [];
+        }
+        throw error;
+      }
+    });
+    return { generation, rules, unavailable };
+  }
+
+  recall(header: string, command: string, input: unknown, now = Date.now()) {
+    if (command !== 'index' && command !== 'detail') throw new ReflectError('USAGE', 'Use recall index or detail.');
+    const args = object(input);
+    const trace = randomUUID();
+    let context: ReturnType<typeof recallTarget> | undefined;
+    let indexGeneration: number | null = null;
+    let hasCoverageGap = false;
+    try {
+      fields(args, command === 'detail' ? ['ref'] : [], command === 'index' ? ['keyword'] : []);
+      const ref = command === 'detail' ? string(args.ref, 36) : null;
+      if (ref && !uuid.test(ref)) throw new ReflectError('INVALID_INPUT', 'Expected a recall reference.');
+      const keyword = args.keyword === undefined ? '' : string(args.keyword, 120).toLowerCase();
+      context = recallTarget(this.root, this.identity, header, this.run, now);
+      const { target, delivery } = context;
+      const day = new Date(now).toISOString().slice(0, 10);
+      const { generation, rules, unavailable } = this.availableRules(context, day, ref);
+      indexGeneration = generation;
+      hasCoverageGap = unavailable > 0;
+      if (command === 'detail') {
+        const rule = rules[0];
+        if (!rule) throw new ReflectError('RECALL_NOT_FOUND', 'The referenced revision is no longer available here.');
+        this.catalog.audit(trace, target, delivery, command, generation, 1, rule.ref, rule.version, 'hit');
+        return { replyTarget: target, trace, rule };
+      }
+      const matches = rules.filter((rule) =>
+        [rule.title, rule.hint].some((value) => value.toLowerCase().includes(keyword)));
+      const items = matches.slice(0, 20).map(({ title, hint, scenario, ref }) => ({ title, hint, scenario, ref }));
+      const outcome = items.length ? 'hit' : 'miss';
+      this.catalog.audit(trace, target, delivery, command, generation, items.length, null, null,
+        hasCoverageGap ? outcome + '_partial' : outcome);
+      return { replyTarget: target, trace, items, incomplete: hasCoverageGap, truncated: matches.length > items.length };
+    } catch (error) {
+      const status = errorInfo(error).code;
+      this.catalog.audit(trace, context?.target ?? null, context?.delivery ?? null, command, indexGeneration, 0, null, null,
+        hasCoverageGap ? status + '_PARTIAL' : status);
+      throw error;
+    }
+  }
+
   query(header: string, command: string, input: unknown, now = Date.now()) {
     if (command !== 'memory' && command !== 'history') throw new ReflectError('USAGE', 'Use memory or history for a scoped query.');
     const delivery = /^\[target=(\S+) msg=([a-f0-9-]+) time=(\d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ) type=human\]$/.exec(header);
@@ -223,11 +305,15 @@ function main() {
       console.log(JSON.stringify(auto.refresh()));
       return;
     }
-    if (!value || !command || (mode !== 'judge' && mode !== 'query')) {
-      throw new ReflectError('USAGE', 'Use automatic.ts refresh, judge TARGET COMMAND [JSON], or query DELIVERY COMMAND [JSON].');
+    if (!value || !command || !['judge', 'query', 'recall'].includes(mode)) {
+      throw new ReflectError('USAGE', 'Use automatic.ts refresh, judge TARGET COMMAND [JSON], query DELIVERY COMMAND [JSON], or recall DELIVERY index|detail [JSON].');
     }
     const input = json === undefined ? {} : object(JSON.parse(json));
     if (command === 'activity') fields(input, []);
+    if (mode === 'recall') {
+      console.log(JSON.stringify(auto.recall(value, command, input)));
+      return;
+    }
     const result = mode === 'judge' ? auto.judge(value, command, input) : auto.query(value, command, input);
     console.log(JSON.stringify(result));
   } finally {
@@ -235,7 +321,7 @@ function main() {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (import.meta.main) {
   try {
     main();
   } catch (error) {
