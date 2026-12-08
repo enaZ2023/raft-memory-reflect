@@ -11,4 +11,6 @@ The local MCP server and CLI share the [SQLite store](../../reflect/store.ts). A
 
 The evidence is the Raft CLI history text as received, including CLI body annotations. Imported messages are immutable on disk. Edits and deletions to already imported IDs are not synchronized by this trial. The adapter has a bounded number of pages per source per refresh and leaves its old cursor on a history gap. The host must maintain a distinct authorized process per scope and protect local configuration, credentials and the workspace from untrusted callers. Query visibility is determined by the process binding and the most recent read status, not a complete viewer ACL or a remote publishing mechanism.
 
+[Autonomous collection](../../reflect/automatic.ts) binds its local SQLite catalog to the confirmed Agent identity. [Participation discovery](../../reflect/participation.ts) identifies authored conversations, followed threads, and followed or assigned tasks. A Raft reminder wakes the Agent, which invokes the runner and judges each source through a local CLI. See [ADR 0003](../decisions/0003-autonomous-runner.md).
+
 Verification: `npm run typecheck`, `make test`, `make ci` and `node reflect/examples/demo.ts`. The synthetic fixture uses a followed thread absent from configuration to correct the channel decision.

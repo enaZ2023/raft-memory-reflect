@@ -110,25 +110,48 @@ export function parsePage(output: string, source: string, anchor: string) {
       rows[rows.length - 1].text += '\n' + line.slice(line.startsWith('  │ ') ? 4 : 3);
       continue;
     }
-    if (/^  $|^$/.test(line)) continue;
+    if (/^  $|^$/.test(line) || (rows.length > 0 && line.startsWith('  · reactions: '))) continue;
     contract('Unrecognized Raft message body or continuation.');
   }
-  if (!rows.length || rows.length !== expectedRows || !rows.some((row) => row.id === anchor)) {
+  if (!rows.length || rows.length !== expectedRows || !rows.some((row) => row.id === anchor || (anchor.length === 8 && row.id.startsWith(anchor)))) {
     contract('Raft history page did not contain its anchor and all numbered messages.');
   }
   return { rows, older, newer };
 }
 
+export function historyArgs(source: string) {
+  return /:#\d+$/.test(source) ? ['task', 'read', source] : ['message', 'read', '--target', source];
+}
+
+export function readAnchor(source: string, id: string, run: Run, limit = 1) {
+  return parsePage(run([...historyArgs(source), '--around', id, '--limit', String(limit)]), source, id);
+}
+
 function seed(source: string, run: Run) {
-  const output = run(['message', 'search', '--target', source, '--sort', 'recent', '--limit', '50']);
+  if (/:#\d+$/.test(source)) {
+    const view = run(['task', 'view', source]);
+    const discussion = view.split(/^Discussion \(latest .*\):$/m)[1];
+    const first = /^- \[msg=([a-f0-9]{8}) seq=\d+ /m.exec(discussion ?? '');
+    if (!first) throw new ReflectError('NO_ANCHOR', 'No discussion anchor was returned by Raft task view.');
+    return first[1];
+  }
+
   const [parent, suffix] = source.slice(1).split(':');
   const label = source.startsWith('#') ? (suffix ? 'thread:' + parent + ':' + suffix : 'channel:' + parent) : null;
-  // Search can return child conversations for a channel. A hit is only an anchor
-  // candidate: the exact-target history read below must confirm its membership.
-  const refs = [...output.matchAll(new RegExp('^<result ref="msg:(' + uuidPattern + ')">\\nSource: (.+)$', 'gm'))];
-  const candidate = label ? refs.find((ref) => ref[2] === label) : refs[0];
-  if (!candidate) throw new ReflectError('NO_ANCHOR', 'No exact-conversation message anchor was returned by Raft search.');
-  return candidate[1];
+  // Only find a starting point here. Exact-conversation reads determine coverage.
+  const search = ['message', 'search', '--target', source, '--sort', 'recent', '--limit', '50'];
+  let offset = 0;
+  for (let page = 0; page < 10; page++) {
+    const output = run(offset ? [...search, '--offset', String(offset)] : search);
+    const refs = [...output.matchAll(new RegExp('^<result ref="msg:(' + uuidPattern + ')">\\nSource: (.+)$', 'gm'))];
+    const candidate = label ? refs.find((ref) => ref[2] === label) : refs[0];
+    if (candidate) return candidate[1];
+    const navigation = /^Filtered message results \(\d+ results · truncated=true · more results exist, page with --offset (\d+)\)$/m.exec(output);
+    const next = Number(navigation?.[1]);
+    if (!Number.isSafeInteger(next) || next <= offset) break;
+    offset = next;
+  }
+  throw new ReflectError('NO_ANCHOR', 'No exact-conversation message anchor was returned by Raft search.');
 }
 
 export function scan(source: string, from: number, run: Run, oldAnchor?: string): SourceScan {
@@ -138,7 +161,7 @@ export function scan(source: string, from: number, run: Run, oldAnchor?: string)
     for (const limit of [pageSize, 25, 11, 5, 3]) {
       if (++visits > pageBudget) throw new ReflectError('PAGE_BUDGET', 'History page limit reached before a contiguous read completed.');
       try {
-        return parsePage(run(['message', 'read', '--target', source, '--around', id, '--limit', String(limit)]), source, id);
+        return readAnchor(source, id, run, limit);
       } catch (error) {
         if (!(error instanceof ReflectError) || error.code !== 'PAGE_CUT' || limit === 3) throw error;
       }

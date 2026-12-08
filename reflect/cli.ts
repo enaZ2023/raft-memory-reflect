@@ -1,17 +1,12 @@
 import { createInterface } from 'node:readline';
 import { date, fields, loadConfig, object, ReflectError, string } from './config.ts';
+import { errorInfo } from './errors.ts';
 import { exportPage } from './overview.ts';
 import { confirmIdentity, readConversation, readIdentity, runRaft } from './raft.ts';
 import { call, tools } from './service.ts';
 import { Store, utcToday } from './store.ts';
 
 const protocols = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
-function errorInfo(error: unknown) {
-  if (error instanceof ReflectError) return { code: error.code, message: error.message };
-  if (error instanceof SyntaxError) return { code: 'INVALID_JSON', message: 'Expected valid JSON.' };
-  return { code: 'LOCAL_FAILURE', message: 'Local storage or runtime operation failed. Check workspace access and the Node version.' };
-}
-
 async function serve(store: Store) {
   let initialized = false;
   let ready = false;

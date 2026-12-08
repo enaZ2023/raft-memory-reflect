@@ -201,3 +201,25 @@ test('a fresh stdio process can query the committed SQLite memory through MCP', 
   const result = JSON.parse(query.result.content[0].text);
   assert.equal(result.decisions.find((row: {key: string}) => row.key === '周报提交时间').value, '每周四 17:00 前');
 });
+
+test('a busy child conversation cannot hide the channel anchor on the first search page', () => {
+  const first = 'Filtered message results (50 results · truncated=true · more results exist, page with --offset 50)\n\n' +
+    '<result ref="msg:' + id(102) + '">\nSource: thread:' + thread.slice(1) + '\n</result>';
+  const fixture = fakeRaft(scenario);
+  const page = scan(channel, 0, (args) => args[1] === 'search' && !args.includes('--offset') ? first : fixture(args));
+  assert.equal(page.gap, null);
+  assert.deepEqual(page.evidence.map((row) => row.id), [id(100), id(101)]);
+});
+
+
+test('Raft reactions metadata does not become evidence or break checkpointed history', () => {
+  const fixture = fakeRaft(scenario);
+  const page = scan(channel, 0, (args) => {
+    const output = fixture(args);
+    if (args[1] !== 'read') return output;
+    return output.replace('交。\n', '交。\n  · reactions: 👍 ×1\n');
+  });
+  assert.equal(page.gap, null);
+  assert.equal(page.evidence.length, 2);
+  assert.ok(page.evidence.every(row => !row.text.includes('reactions')));
+});
