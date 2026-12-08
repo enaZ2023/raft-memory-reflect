@@ -2,7 +2,7 @@ import { closeSync, constants, fchmodSync, fstatSync, openSync, realpathSync } f
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import { fields, object, ReflectError, threadId, uuid } from './config.ts';
+import { fields, object, ReflectError, string, threadId, uuid } from './config.ts';
 import type { Binding } from './config.ts';
 import { errorInfo } from './errors.ts';
 import { exportStatus } from './overview.ts';
@@ -10,7 +10,7 @@ import { conversationScope, conversationTarget, discoverParticipation } from './
 import { readAnchor, readIdentity, runRaft, scan } from './raft.ts';
 import type { Run } from './raft.ts';
 import { call } from './service.ts';
-import { Store, workspaceDirectory } from './store.ts';
+import { Store, utcToday, workspaceDirectory } from './store.ts';
 
 type Source = {
   target: string;
@@ -152,8 +152,9 @@ export class AutomaticReflect {
     conversationTarget(target);
     const source = this.catalog.source(target);
     if (!source?.anchor || source.gap) throw new ReflectError('SCOPE_UNAVAILABLE', 'This exact conversation is not readable in the catalog.');
+    let scope: ReturnType<typeof conversationScope>;
     try {
-      const scope = conversationScope(target, this.run);
+      scope = conversationScope(target, this.run);
       if (scope.id !== source.scope) throw new ReflectError('SCOPE_UNAVAILABLE', 'The source identity changed.');
       readAnchor(target, source.anchor, this.run);
     } catch {
@@ -162,16 +163,28 @@ export class AutomaticReflect {
       try { exportStatus(stale); } finally { stale.close(); }
       throw new ReflectError('SCOPE_UNAVAILABLE', 'This conversation can no longer be confirmed by Raft.');
     }
-    return this.store(target, source.scope);
+    return { store: this.store(target, source.scope), scope };
   }
 
   judge(target: string, command: string, input: unknown) {
-    if (command !== 'activity' && command !== 'submit') {
-      throw new ReflectError('USAGE', 'Use activity or submit for automated judgments.');
+    if (!['activity', 'context', 'history', 'submit'].includes(command)) {
+      throw new ReflectError('USAGE', 'Use activity, context, history or submit for automated judgments.');
     }
-    const store = this.currentStore(target);
+    const args = object(input);
+    const { store, scope } = this.currentStore(target);
     try {
-      return call(store, command, input);
+      if (command === 'activity') {
+        fields(args, []);
+        return store.judgmentActivity(utcToday());
+      }
+      if (command === 'context') {
+        fields(args, ['after']);
+        return store.judgmentContextPage(utcToday(), string(args.after, 160));
+      }
+      if (command === 'history') {
+        fields(args, ['key']);
+      }
+      return call(store, command, args, scope.visibility === 'public' ? scope.channelId : undefined);
     } finally {
       store.close();
     }
@@ -185,7 +198,7 @@ export class AutomaticReflect {
     }
     const [, target, messageId, label] = delivery;
     conversationTarget(target);
-    const store = this.currentStore(target);
+    const { store } = this.currentStore(target);
     try {
       const row = readAnchor(target, messageId, this.run).rows[0];
       const time = Date.parse(row.time);

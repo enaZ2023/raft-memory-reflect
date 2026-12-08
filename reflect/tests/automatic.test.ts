@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type { Store } from '../store.ts';
 import test from 'node:test';
 import { AutomaticReflect } from '../automatic.ts';
 import { ReflectError } from '../config.ts';
@@ -30,7 +32,8 @@ function fixture(rows: Evidence[], denied = new Set<string>()): Run {
     }
     if (family === 'task' && command === 'view') {
       const entry = rows.find(r => r.source === target);
-      return '## Task ' + target + '\n\nDiscussion (latest 1, oldest first):\n- [msg=' + entry!.id.slice(0, 8) + ' seq=12 type=human] @tester: note';
+      if (!entry) return '## Task ' + target + '\n\nDiscussion (latest 0, oldest first):';
+      return '## Task ' + target + '\n\nDiscussion (latest 1, oldest first):\n- [msg=' + entry.id.slice(0, 8) + ' seq=12 type=human] @tester: note';
     }
     if (family === 'task' && command === 'read') {
       const requested = args[4];
@@ -119,4 +122,73 @@ test('participation discovers a new thread and a task, refreshes exactly once, a
     : fixture(rows)(args);
   assert.throws(() => new AutomaticReflect(root, wrongOwner), (error) =>
     error instanceof ReflectError && error.code === 'IDENTITY_MISMATCH');
+});
+
+test('automated judgment compares a frozen batch against old decisions only from its own source', (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'reflect-context-test-')));
+  t.after(() => rmSync(root, { recursive: true }));
+  const original = message(channel, 100, '以后 Atlas 项目的代码交付一律附 PR。');
+  const rows = [original, message(channel, 101, '收到', '@test-agent'),
+    message(otherChannel, 200, sensitive), message(otherChannel, 201, '收到', '@test-agent')];
+  let auto = new AutomaticReflect(root, fixture(rows));
+  const activity = (target: string) =>
+    auto.judge(target, 'activity', {}) as ReturnType<Store['judgmentActivity']>;
+  const commit = (target: string, batch: ReturnType<Store['judgmentActivity']>, decision: {evidence: string[]} & Record<string, unknown>) =>
+    auto.judge(target, 'submit', { batch: batch.batch, decisions: [
+      decision, ...batch.evidence.filter(row => row && !decision.evidence.includes(row.id)).map(row =>
+        ({ action: 'observe', reason: 'Context', evidence: [row!.id] })),
+    ] });
+  const set = (base: number, value: string, evidence: Evidence) => ({
+    action: 'set', key: 'delivery', base, value, effective: '2026-12-04',
+    reason: 'Explicit ongoing rule', evidence: [evidence.id],
+  });
+  try {
+    auto.refresh();
+    commit(channel, activity(channel), set(0, '附 PR', original));
+    commit(otherChannel, activity(otherChannel), set(0, sensitive, rows[2]));
+  } finally {
+    auto.close();
+  }
+
+  // A pre-P1 database has the same revision history without this additive table.
+  const db = new DatabaseSync(join(root, '.reflect-auto', 'memory', 'reflect.sqlite'));
+  db.exec('DROP TABLE IF EXISTS project_rules');
+  db.close();
+  auto = new AutomaticReflect(root, fixture(rows));
+  try {
+    const repeat = message(channel, 103, '还是要附 PR。');
+    rows.push(repeat);
+    auto.refresh();
+    const repeated = activity(channel);
+    assert.ok(repeated.context, 'The next batch needs existing same-source decisions');
+    const [previous] = repeated.context.rows;
+    assert.equal(previous.key, 'delivery');
+    assert.equal(previous.base, 1);
+    assert.equal(previous.effective?.summary, '附 PR');
+    assert.deepEqual(previous.effective?.evidence, [original.id]);
+    assert.equal(previous.effective?.rule, null);
+    assert.doesNotMatch(JSON.stringify(repeated.context), /HARBOR-REVIEW-PRIVATE/);
+    const observed = { action: 'observe', key: 'delivery', reason: 'Reaffirmation', evidence: [repeat.id] };
+    assert.deepEqual(commit(channel, repeated, observed), commit(channel, repeated, observed));
+    const oneOff = message(channel, 104, '只这次先发 commit。');
+    rows.push(oneOff);
+    auto.refresh();
+    commit(channel, activity(channel), { ...observed, action: 'exception', evidence: [oneOff.id] });
+    const correction = message(channel, 105, '以后交付附 PR 和最新 SHA。');
+    rows.push(correction);
+    auto.refresh();
+    const pending = activity(channel);
+    assert.equal(pending.context.rows[0].effective?.version, 1);
+    assert.throws(() => commit(channel, pending, set(0, '附 PR 和最新 SHA', correction)), { code: 'VERSION_CONFLICT' });
+    assert.equal(activity(channel).batch, pending.batch);
+    const rule = { title: '代码交付', hint: '附 PR 和最新 SHA', scenario: 'code-delivery' };
+    commit(channel, pending, { ...set(1, '附 PR 和最新 SHA', correction), rule });
+    assert.deepEqual(activity(channel).context.rows[0].effective?.rule, rule);
+    const history = auto.judge(channel, 'history', { key: 'delivery' }) as ReturnType<Store['history']>;
+    assert.deepEqual(history.revisions.map(row => row.version), [2, 1]);
+    assert.equal(history.observations.filter(row => row.action === 'exception').length, 1);
+    assert.equal(activity(otherChannel).context.rows[0].effective?.summary, sensitive);
+  } finally {
+    auto.close();
+  }
 });
