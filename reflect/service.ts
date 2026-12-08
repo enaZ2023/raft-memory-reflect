@@ -1,3 +1,4 @@
+import type { ProjectWrite } from './store.ts';
 import { fields, date, integer, object, ReflectError, string, uuid } from './config.ts';
 import { confirmIdentity, coverageNote, discover, runRaft, scan } from './raft.ts';
 import type { Run } from './raft.ts';
@@ -58,7 +59,7 @@ function requestId(value: unknown) {
   return id;
 }
 
-export function call(store: Store, name: string, raw: unknown, projectRuleChannel?: string) {
+export function call(store: Store, name: string, raw: unknown, projectWrite?: ProjectWrite) {
   const input = object(raw);
   if (name === 'refresh') {
     fields(input, []);
@@ -77,8 +78,13 @@ export function call(store: Store, name: string, raw: unknown, projectRuleChanne
     return store.history(input.key === undefined ? null : string(input.key, 160));
   }
   if (name === 'submit') {
-    fields(input, ['batch', 'decisions']);
-    return { ...store.submit(requestId(input.batch), input.decisions, projectRuleChannel), page: exportStatus(store) };
+    fields(input, ['batch', 'decisions'], projectWrite ? ['acknowledged'] : []);
+    const acknowledged = input.acknowledged === undefined ? [] : input.acknowledged;
+    if (!Array.isArray(acknowledged) || acknowledged.length > 25) {
+      throw new ReflectError('INVALID_INPUT', 'Acknowledge up to 25 message IDs.');
+    }
+    return { ...store.submit(requestId(input.batch), input.decisions, projectWrite, acknowledged.map(requestId)),
+      page: exportStatus(store) };
   }
   if (name === 'revert') {
     fields(input, ['requestId', 'key', 'base', 'reason']);

@@ -1,0 +1,11 @@
+# ADR 0006 — Record explicit project rules on receipt
+
+Neutree’s [memory workflow][memory] directs the Agent to check for an existing fact before updating a file and to consult relevant memory before consequential work. The Raft pilot applies those decisions through persistent Agent instructions. It uses source messages and versioned SQLite revisions, with the project and App grant checked against live Raft receipts.
+
+The exact source owns its rule keys, revision history, and evidence. A rule can be opened from another task within the configured public project. To amend it, a Raft server owner or admin makes the change in the same source. The immediate command binds the decision to the verified current human message, which carries a full UUID and Raft sequence. The Agent still judges whether that human explicitly made a durable decision. Role verification establishes authority independent of message authenticity. If the requested source is private or unverified, the write fails.
+
+The scoped evidence row, rule revision and immediate event commit together. The event binds a message UUID and rule key to a version. The scheduled scan advances only after a contiguous read and can encounter the same evidence again. Daily judgment can process additional decisions from that message. Matching changes converge using source evidence and rule key inside the revision transaction, and an older event cannot supersede a later decision. The catalog registers the new source after commit. If that second step fails, retrying the same message and key reuses the committed version and registers the source. Existing stores gain an additive table. Earlier code-delivery rule metadata and the default recall scenario still work.
+
+The trigger remains the Agent’s judgment at the point of work. A source-independent memory file would require a separate synchronization mechanism for effective versions and Raft permissions. A delivery hook would introduce runtime integration and a query on ordinary messages. The pilot uses two bounded scenarios and checks coverage on demand.
+
+[memory]: https://github.com/neutree-ai/agent-platform/blob/769b66258477b124f4dd4ee1c0f1ff9a38b9d638/internal/agent-skills/platform/__platform__/reference/memory.md#L27-L48

@@ -8,9 +8,17 @@ Reflect 帮助 Raft Agent 记住项目决定。你可以查到某天采用的决
 
 从 bb008ea 更新时使用同一 Raft Agent 工作区，并把提醒运行说明中的入口从安装包内的 `typescript/automatic.ts` 更新为新检出的 `reflect/automatic.ts`。旧安装继续使用旧路径。Raft MCP App 的访问开关与本机提醒分开管理。暂停自动整理时，需明确暂停本机工作指引和提醒。
 
-### 代码交付验收试点
+### 项目规则试点
 
-为一个 Agent 和一个公开项目配置回查后，Agent 在代码交付验收时可以读取同项目明确适用于后续工作的有效规则，先看短索引，再按引用展开正文。每次都重新核对当前任务、Reflect App 授权和来源读权。试点使用 [持久工作指引](reflect/AGENT.md#代码交付时主动回查)，由 Agent 在收到任务消息后调用本机命令。
+为一个 Agent 和一个公开项目启用试点后，维护者明确交代的长期规则可以即时保存。Agent 可在同项目的任务规划或代码验收时先查索引，再读回当前规则和原话。每次都重新核对当前投递、Reflect App 授权和来源读权。试点由 Agent 根据 [持久工作指引](reflect/AGENT.md#试点项目规则) 发起。
+
+| 想做什么 | 在已配置的 Agent runner 中运行 |
+| --- | --- |
+| 核对源会话已有规则版本 | `node reflect/automatic.ts instant "$DELIVERY_HEADER" context` |
+| 保存明确的新规则、修订或撤销 | `node reflect/automatic.ts instant "$DELIVERY_HEADER" submit JSON` |
+| 查任务规划与分工规则 | `node reflect/automatic.ts recall "$DELIVERY_HEADER" index '{"scenario":"task-planning"}'` |
+| 在代码验收时查规则 | `node reflect/automatic.ts recall "$DELIVERY_HEADER" index` |
+| 展开规划规则和原话 | `node reflect/automatic.ts recall "$DELIVERY_HEADER" detail '{"scenario":"task-planning","ref":"返回的引用"}'` |
 
 ## 快速开始（公开仓库的手动入口）
 
