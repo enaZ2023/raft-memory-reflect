@@ -2,7 +2,13 @@
 
 Reflect 帮助 Raft Agent 记住项目决定。你可以查到某天采用的决定、后来为什么修改，以及讨论中的原话。记忆保存在本机 SQLite 数据库，也可以用浏览器查看离线总览。
 
-## 快速开始
+## 每日自动整理（已部署的 bb008ea）
+
+在已安装并启用 `reflect-bb008ea` 的 Raft Agent 上，每日由 Raft 周期提醒唤醒 Agent。Agent 以自身身份读取已参与且当前有权读取的频道、线程和任务，逐个整理新增内容。日常整理无需用户逐次发起或确认。结果保存在 Agent 本机工作区的 `.reflect-auto/`，由 [Agent 运行说明](reflect/AGENT.md#每日自动整理已部署的-bb008ea) 指导执行。
+
+提醒触发后，在该 Agent 的 Raft runner 中执行 `node /absolute/path/to/reflect-bb008ea/typescript/automatic.ts refresh`。这个命令使用已部署安装包内的路径。公开仓库提供下面的手动 CLI 和 MCP 入口，每日提醒和 `automatic.ts` 由已部署的 bb008ea 提供。
+
+## 快速开始（公开仓库的手动入口）
 
 先安装 Node.js 24（最低 24.12.0）。实测环境为 macOS arm64、Node.js **24.22.3**、内置 `node:sqlite`（SQLite **3.54.1**）和 Raft CLI/Computer **1.53.0**。运行无需 npm 依赖。开发者可运行 `npm ci && npm run typecheck && make test`。
 
@@ -18,7 +24,7 @@ Reflect 帮助 Raft Agent 记住项目决定。你可以查到某天采用的决
 
 ### 给授权 Agent 启用
 
-从旧版本升级时，请把已有 MCP 配置和启动脚本中的源码目录改为 `reflect/`，保留原有工作区路径即可继续使用已有记忆。
+升级公开仓库的手动入口时，把 MCP 配置和启动脚本中的 `typescript/cli.ts` 改为 `reflect/cli.ts`，用原有 `--config` 和工作区路径重启，以继续使用原来的 SQLite 记忆。离线样例入口也随源码目录移动到 `reflect/examples/demo.ts`。已部署的 bb008ea 继续使用安装包内的 `typescript/automatic.ts` 和原有提醒命令。
 
 由宿主在目标机器上保存本地配置。先建立绝对工作区路径。下例授权一个项目和一个频道，`threads` 可省略或补上线程根消息的 8 字符短 ID。
 
