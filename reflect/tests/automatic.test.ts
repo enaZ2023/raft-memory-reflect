@@ -1,0 +1,122 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { AutomaticReflect } from '../automatic.ts';
+import { ReflectError } from '../config.ts';
+import { channel, day, fakeRaft, message, otherChannel, thread } from '../examples/scenario.ts';
+import type { Evidence, Run } from '../raft.ts';
+
+const task = channel + ':#7';
+const sensitive = 'HARBOR-REVIEW-PRIVATE';
+const now = Date.parse('2026-12-04T09:31:00Z');
+
+function fixture(rows: Evidence[], denied = new Set<string>()): Run {
+  const raft = fakeRaft(rows, denied);
+  return (args) => {
+    const [family, command, target] = args;
+    if (family === 'profile') return '## Profile\n\n- Type: agent\n- Handle: @test-agent\n';
+    if (family === 'message' && command === 'search' && args.includes('--sender')) {
+      return 'Filtered message results (2 results)\n\n' +
+        rows.filter(r => r.author === '@test-agent' && !r.source.includes(':#')).map(r =>
+          '<result ref="msg:' + r.id + '">\nSource: ' + (r.source.includes(':') ? 'thread:' : 'channel:') +
+          r.source.slice(1) + '\nSender: test-agent (agent)\n</result>').join('\n\n');
+    }
+    if (family === 'thread') return 'No followed threads.';
+    if (family === 'task' && command === 'list') {
+      if (target === '--following') return '## Task conversations you follow on this server (1)\n\n- ' + task + ' "Trial" [in_progress]\n';
+      return '## My assigned tasks on this server (status=all)\n\n';
+    }
+    if (family === 'task' && command === 'view') {
+      const entry = rows.find(r => r.source === target);
+      return '## Task ' + target + '\n\nDiscussion (latest 1, oldest first):\n- [msg=' + entry!.id.slice(0, 8) + ' seq=12 type=human] @tester: note';
+    }
+    if (family === 'task' && command === 'read') {
+      const requested = args[4];
+      const id = rows.find(r => r.source === target && r.id.startsWith(requested))?.id ?? requested;
+      return raft(['message', 'read', '--target', target, '--around', id, '--limit', args[6]])
+        .replace('Around: ' + id + '.', 'Around: ' + requested + '.');
+    }
+    return raft(args);
+  };
+}
+
+function delivery(row: Evidence) {
+  return '[target=' + row.source + ' msg=' + row.id + ' time=' + row.time.replace('T', ' ') + ' type=human]';
+}
+
+test('participation discovers a new thread and a task, refreshes exactly once, and fails closed on rights loss', (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'reflect-auto-test-')));
+  t.after(() => rmSync(root, { recursive: true }));
+  // Every row gets a distinct short prefix; Raft uses these for task discussion anchors.
+  const row = (target: string, seq: number, body: string, author?: string) => ({
+    ...message(target, seq, body, author), id: (0xa0000000 + seq).toString(16) + '-0000-4000-8000-000000000000',
+  });
+  const first = row(channel, 10, 'The Atlas review is Friday.');
+  const marker = row(otherChannel, 20, sensitive);
+  const query = row(channel, 25, 'When is the review?');
+  const rows = [first, row(channel, 11, 'Acknowledged', '@test-agent'), marker,
+    row(otherChannel, 21, 'Acknowledged', '@test-agent'), row(task, 12, 'Task notes'), query];
+  const denied = new Set<string>();
+  const auto = new AutomaticReflect(root, fixture(rows, denied));
+  const judge = (target: string, evidence: Evidence, value: string, base: number) => {
+    const batch = auto.judge(target, 'activity', {}) as { batch: string; evidence: Evidence[] };
+    assert.ok(batch.batch);
+    auto.judge(target, 'submit', { batch: batch.batch, decisions: [{ action: 'set', key: 'review',
+      reason: 'Explicit decision', value, base, effective: '2026-12-04', evidence: [evidence.id] },
+      ...batch.evidence.filter(r => r.id !== evidence.id)
+        .map(r => ({ action: 'observe', reason: 'Context', evidence: [r.id] }))] });
+  };
+  try {
+    const initial = auto.refresh();
+    assert.deepEqual(initial.sources.map(r => r.target), [channel, otherChannel, task]);
+    assert.ok(initial.sources.every(r => r.gap === null));
+    judge(channel, first, 'Friday', 0);
+    judge(otherChannel, marker, sensitive, 0);
+
+    const correction = row(channel, 26, 'The Atlas review moves to Thursday.');
+    const threadDecision = row(thread, 30, 'Use a separate thread workflow.');
+    const threadQuery = row(thread, 32, 'What is the workflow?');
+    rows.push(correction, threadDecision, row(thread, 31, 'Acknowledged', '@test-agent'), threadQuery);
+    const second = auto.refresh();
+    assert.equal(second.sources.find(r => r.target === channel)?.imported, 1);
+    assert.equal(second.sources.find(r => r.target === thread)?.imported, 3);
+    judge(channel, correction, 'Thursday', 1);
+    judge(thread, threadDecision, 'Thread workflow', 0);
+    const requested = auto.query(delivery(query), 'memory', { asOf: day }, now);
+    assert.equal(requested.replyTarget, channel);
+    assert.match(JSON.stringify(requested.data), /Thursday/);
+    assert.doesNotMatch(JSON.stringify(requested.data), /HARBOR-REVIEW-PRIVATE|Thread workflow/);
+    assert.match(JSON.stringify(auto.query(delivery(threadQuery), 'memory', { asOf: day }, now).data), /Thread workflow/);
+    assert.throws(() => auto.query(delivery(query).replace(channel, otherChannel), 'memory', {}, now));
+    assert.ok(auto.refresh().sources.every(r => r.imported === 0));
+
+    denied.add(otherChannel);
+    assert.throws(() => auto.query(delivery(marker), 'memory', {}, now), { code: 'SCOPE_UNAVAILABLE' });
+    assert.ok(auto.refresh().sources.find(r => r.target === otherChannel)?.gap);
+    assert.throws(() => auto.judge(otherChannel, 'activity', {}), { code: 'SCOPE_UNAVAILABLE' });
+    const overview = join(root, '.reflect-auto', 'artifacts', 'memory-overview', 'index.html');
+    assert.doesNotMatch(readFileSync(overview, 'utf8'), /HARBOR-REVIEW-PRIVATE/);
+    denied.delete(otherChannel);
+    const restored = auto.refresh().sources.find(r => r.target === otherChannel);
+    assert.equal(restored?.gap, null);
+    assert.equal(restored?.imported, 0);
+    assert.match(readFileSync(overview, 'utf8'), /HARBOR-REVIEW-PRIVATE/);
+  } finally {
+    auto.close();
+  }
+
+  const reopened = new AutomaticReflect(root, fixture(rows));
+  try {
+    assert.match(JSON.stringify(reopened.query(delivery(query), 'memory', { asOf: day }, now).data), /Thursday/);
+  } finally {
+    reopened.close();
+  }
+
+  const wrongOwner: Run = (args) => args[0] === 'auth'
+    ? fixture(rows)(args).replace(/"agentId":"[^"]+"/, '"agentId":"10000000-0000-4000-8000-000000000001"')
+    : fixture(rows)(args);
+  assert.throws(() => new AutomaticReflect(root, wrongOwner), (error) =>
+    error instanceof ReflectError && error.code === 'IDENTITY_MISMATCH');
+});
