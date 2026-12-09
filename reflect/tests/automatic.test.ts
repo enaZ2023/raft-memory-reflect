@@ -137,6 +137,65 @@ test('participation discovers a new thread and a task, refreshes exactly once, a
     error instanceof ReflectError && error.code === 'IDENTITY_MISMATCH');
 });
 
+test('Raft 1.61 frames resume a persisted legacy cursor and replay without duplicates', (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'reflect-frames-test-')));
+  t.after(() => rmSync(root, { recursive: true }));
+  const first = message(channel, 10, 'Legacy post', '@test-agent');
+  const second = message(channel, 11, 'New post\n[raft about who=@Quoted by=self]\nActual second line', '@example');
+  const legacy = new AutomaticReflect(root, fixture([first]));
+  try {
+    const result = legacy.refresh().sources.find(row => row.target === channel);
+    assert.equal(result?.imported, 1);
+    assert.equal(result?.through, 10);
+  } finally {
+    legacy.close();
+  }
+
+  const runLegacy = fixture([first, second]);
+  let extraFrame = '\n[raft future id=example]';
+  const readAnchors: string[] = [];
+  const run: Run = (args) => {
+    const page = runLegacy(args);
+    if (args[0] !== 'message' || args[1] !== 'read' || args[3] !== channel) return page;
+    readAnchors.push(args[5]);
+    return page
+      .replace('type=human] @test-agent: Legacy post', 'type=human replyCount=1 replyTarget=#atlas-demo:c0ffee00 frames=1] @test-agent: Legacy post\n[raft about who=@test-agent by=self]\n│ Example profile')
+      .replace('type=human] @example: New post', 'type=human replyTarget=#atlas-demo:c0ffee00 frames=1] @example: New post')
+      .replace('  │ Actual second line', [
+        '  │ Actual second line',
+        '[raft about who=@example by=self]',
+        '│ Example profile',
+        '[raft attachment id=11111111-1111-4111-8111-111111111111]',
+        '│ example.pdf',
+        'Download: raft attachment view --id 11111111-1111-4111-8111-111111111111 --output <path>',
+        '[raft task ref=#atlas-demo:#7 status=todo assignee=@example]',
+        '[raft reaction emoji=👍 who=@example]',
+      ].join('\n') + extraFrame);
+  };
+
+  const auto = new AutomaticReflect(root, run);
+  t.after(() => auto.close());
+  const refresh = () => auto.refresh().sources.find(row => row.target === channel)!;
+  const blocked = refresh();
+  assert.match(blocked.gap!, /^RAFT_OUTPUT/);
+  assert.deepEqual([blocked.from, blocked.through, blocked.imported], [10, 10, 0]);
+  assert.equal(readAnchors.at(-1), first.id);
+
+  extraFrame = '';
+  const resumed = refresh();
+  assert.equal(resumed.gap, null);
+  assert.deepEqual([resumed.from, resumed.through, resumed.imported], [10, 11, 1]);
+  assert.equal(readAnchors.at(-1), first.id);
+  const replay = refresh();
+  assert.equal(replay.gap, null);
+  assert.deepEqual([replay.from, replay.through, replay.imported], [11, 11, 0]);
+  assert.equal(readAnchors.at(-1), second.id);
+  const activity = auto.judge(channel, 'activity', {}) as { evidence: Evidence[] };
+  assert.deepEqual(activity.evidence.map(row => [row.id, row.text]), [
+    [first.id, first.text], [second.id, second.text],
+  ]);
+});
+
 test('automated judgment compares a frozen batch against old decisions only from its own source', (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'reflect-context-test-')));
   t.after(() => rmSync(root, { recursive: true }));

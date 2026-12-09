@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { ReflectError } from '../config.ts';
 import { channel, day, demoBinding, fakeRaft, id, judgments, message, otherChannel, reflectDemo, scenario, thread } from '../examples/scenario.ts';
 import { exportPage } from '../overview.ts';
-import { scan } from '../raft.ts';
+import { parsePage, scan } from '../raft.ts';
 import { call, refresh } from '../service.ts';
 import { Store } from '../store.ts';
 
@@ -49,6 +49,48 @@ test('paging survives a smaller Raft output budget without skipping or duplicati
   assert.equal(first.evidence[30].text, '正文\n示例');
   const fromMiddle = scan(channel, 49, run, id(49));
   assert.deepEqual(fromMiddle.evidence.map((row) => row.seq), rows.slice(49).map((row) => row.seq));
+});
+
+test('Raft 1.61 metadata is scoped to framed rows and system continuations keep their context', () => {
+  const [notice, voice] = [
+    { ...message(channel, 10, 'Task updated: <title>', '@System'), kind: 'system' },
+    { ...message(channel, 11, 'Voice message', '@example'), kind: 'agent' },
+  ];
+  const page = fakeRaft([notice, voice])(['message', 'read', '--target', channel, '--around', notice.id, '--limit', '5'])
+    .replace('type=system] @System: Task updated: <title>', [
+      'type=system frames=1] @System: Task updated: <title>',
+      '  ↳ System continuation',
+      '[raft value of=msg key=title]',
+      '│ Example task title',
+      '[raft task-edit ref=#atlas-demo:#7]',
+      '│ Example edited title',
+      '│ Example edited description',
+    ].join('\n'))
+    .replace('type=agent] @example: Voice message', [
+      'type=agent posted_by=voice_call frames=1] @example: Voice message',
+      '[raft note worker=example]',
+      '│ Example worker note',
+      '[raft card id=example]',
+      '│ Example card text',
+      '[raft card-status id=example status=pending]',
+      'View: raft action view --id example',
+    ].join('\n'));
+
+  assert.deepEqual(parsePage(page, channel, notice.id).rows, [
+    { ...notice, text: 'Task updated: <title>\nSystem continuation' }, voice,
+  ]);
+
+  const invalidPages = [
+    page.replace('type=system frames=1', 'type=system'),
+    page.replace('│ Example task title\n', ''),
+    page.replace('│ Example worker note', '  │ Misplaced body'),
+    page.replace('type=system frames=1', 'type=system unknown=1 frames=1'),
+    page.replace('[raft note worker=example]', '  ↳ Misplaced system continuation'),
+    page + '│ Orphaned frame value\n',
+  ];
+  for (const invalid of invalidPages) {
+    assert.throws(() => parsePage(invalid, channel, notice.id), isCode('RAFT_OUTPUT'));
+  }
 });
 
 test('channel and private/other-project evidence cannot leak through judgment or query', (t) => {

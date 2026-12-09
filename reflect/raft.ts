@@ -16,9 +16,19 @@ const pageBudget = 80;
 const rowPattern = new RegExp(
   '^\\[(\\d+)/(\\d+) seq=(\\d+) msg=(' + uuidPattern +
   ') time=(\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\dZ) type=(human|agent|system|third_party_app)' +
-  '(?: [^\\]\\r\\n]+)?\\] (.+?): (.*)$',
+  '((?: (?:replyCount=\\d+|replyTarget=[^\\s\\]]+|posted_by=voice_call|frames=1))*)\\] (.+?): (.*)$',
   'u',
 );
+
+// Raft 1.61 renders frame values at column zero and message continuations with
+// two spaces. Frame values can contain user text and never become evidence.
+const framePattern = /^\[raft (about|attachment|task|note|reaction|card|card-status|task-edit|value)(?: [a-z][a-z_-]*=[^\s\]]+)+\]$/u;
+const quotedFrames = new Set(['about', 'attachment', 'note', 'card', 'task-edit', 'value']);
+const frameActions = new Map([
+  ['attachment', /^Download: raft attachment view /],
+  ['task', /^Reply: raft task reply /],
+  ['card-status', /^View: raft action view /],
+]);
 
 function contract(message: string): never {
   throw new ReflectError('RAFT_OUTPUT', message);
@@ -91,7 +101,17 @@ export function parsePage(output: string, source: string, anchor: string) {
   if (lines.some((line) => !/^(Older|Newer|Coverage): /.test(line))) contract('Unrecognized Raft history navigation.');
   const rows: Evidence[] = [];
   let expectedRows = 0;
+  let framed = false;
+  let frame: string | undefined;
+  let quoted = false;
+  let systemText = false;
   for (const line of bodyParts.join('\n\n').split('\n')) {
+    if (frame && quotedFrames.has(frame) && /^│(?: |$)/u.test(line)) {
+      quoted = true;
+      continue;
+    }
+    if (frame && quotedFrames.has(frame) && !quoted) contract('Raft frame is missing its quoted value.');
+
     const row = rowPattern.exec(line);
     if (row) {
       if (Number(row[1]) !== rows.length + 1 || (rows.length > 0 && Number(row[2]) !== expectedRows)) {
@@ -103,16 +123,38 @@ export function parsePage(output: string, source: string, anchor: string) {
       if (!Number.isSafeInteger(seq) || seq <= (rows.at(-1)?.seq ?? 0) || !Number.isFinite(Date.parse(time))) {
         contract('Raft message sequence or time is invalid.');
       }
-      rows.push({ id: row[4], source, seq, time, kind: row[6], author: row[7], text: row[8] });
+      framed = row[7].split(' ').includes('frames=1');
+      frame = undefined;
+      quoted = false;
+      systemText = row[6] === 'system' || (framed && row[6] === 'third_party_app' && row[8].startsWith('@system.'));
+      rows.push({ id: row[4], source, seq, time, kind: row[6], author: row[8], text: row[9] });
       continue;
     }
-    if (line.startsWith('  │') && rows.length) {
-      rows[rows.length - 1].text += '\n' + line.slice(line.startsWith('  │ ') ? 4 : 3);
+    const current = rows.at(-1);
+    if (!frame && current && systemText && line.startsWith('  ↳ ')) {
+      current.text += '\n' + line.slice(4);
       continue;
     }
-    if (/^  $|^$/.test(line) || (rows.length > 0 && line.startsWith('  · reactions: '))) continue;
+    if (!frame && current && /^  │(?: |$)/u.test(line)) {
+      current.text += '\n' + line.slice(4);
+      systemText = false;
+      continue;
+    }
+    if (/^  $|^$/.test(line) || (current && !frame && line.startsWith('  · reactions: '))) continue;
+    const nextFrame = framed ? framePattern.exec(line) : null;
+    if (nextFrame) {
+      frame = nextFrame[1];
+      quoted = false;
+      continue;
+    }
+    if (frame && frameActions.get(frame)?.test(line)) {
+      // Retain the metadata boundary, but an action can appear only once.
+      frame = 'action';
+      continue;
+    }
     contract('Unrecognized Raft message body or continuation.');
   }
+  if (frame && quotedFrames.has(frame) && !quoted) contract('Raft frame is missing its quoted value.');
   if (!rows.length || rows.length !== expectedRows || !rows.some((row) => row.id === anchor || (anchor.length === 8 && row.id.startsWith(anchor)))) {
     contract('Raft history page did not contain its anchor and all numbered messages.');
   }
