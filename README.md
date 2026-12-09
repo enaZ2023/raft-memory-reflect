@@ -22,12 +22,12 @@ Reflect 帮助 Raft Agent 记住项目决定。你可以查到某天采用的决
 
 ## 快速开始（公开仓库的手动入口）
 
-先安装 Node.js 24（最低 24.12.0）。实测环境为 macOS arm64、Node.js **24.22.3**、内置 `node:sqlite`（SQLite **3.54.1**）和 Raft CLI/Computer **1.53.0**。运行无需 npm 依赖。开发者可运行 `npm ci && npm run typecheck && make test`。
+先安装 Node.js 24（最低 24.12.0）。实测环境为 macOS arm64、Node.js **24.22.3**、内置 `node:sqlite`（SQLite **3.54.1**）。历史读取兼容 Raft CLI/Computer **1.53.0** 和 **1.61.0**。运行无需 npm 依赖。开发者可运行 `npm ci && npm run typecheck && make test`。
 
 | 想做什么 | 命令 |
 | --- | --- |
 | 生成离线合成样例 | `node reflect/examples/demo.ts`，打开命令打印的 HTML |
-| 读取真实 Raft 新消息 | `node reflect/cli.ts --config /absolute/config.json refresh` |
+| 从已有进度读取 Raft 新消息 | `node reflect/cli.ts --config /absolute/config.json refresh` |
 | 交给 Agent 判断 | 把下方 stdio 入口绑定到授权会话，采用 [Agent 使用说明](reflect/AGENT.md) |
 | 查今天的决定 | `node reflect/cli.ts --config /absolute/config.json memory` |
 | 查指定日期 | 命令末尾传入 `memory '{"asOf":"2026-12-10"}'` |
